@@ -36,6 +36,7 @@ class BackendConfigClient:
         timeout: float = 5.0,
         uri_resolver: Callable[[str | None, dict[str, Any]], str] | dict[str, str] | None = None,
         request_adapter: Callable[[str, str, dict[str, Any] | None, dict[str, Any] | None], dict[str, Any]] | None = None,
+        credential_resolver: Any = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.email = email or os.getenv("EDGE_SERVICE_EMAIL")
@@ -44,6 +45,8 @@ class BackendConfigClient:
         self.timeout = timeout
         self.uri_resolver = uri_resolver
         self.request_adapter = request_adapter
+        self.credential_resolver = credential_resolver
+        self._dvr_cache: dict[int, dict[str, Any]] = {}
 
     def _get_headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -117,25 +120,79 @@ class BackendConfigClient:
             logger.error("Network error during GET %s: %s", path, e)
             return None
 
+    def fetch_dvr_device(self, dvr_id: int) -> dict[str, Any] | None:
+        """Fetch DVR/NVR device metadata by ID (cached)."""
+        if dvr_id in self._dvr_cache:
+            return self._dvr_cache[dvr_id]
+        data = self._http_get(f"/api/v1/dvr-devices/{dvr_id}")
+        if data:
+            self._dvr_cache[dvr_id] = data
+            return data
+        return None
+
     def resolve_stream_uri(self, secret_ref: str | None, camera_data: dict[str, Any]) -> str:
         """
         Resolve a camera's physical stream URI from secret manager or environment mapping.
+        Supports both standalone IP cameras and DVR/NVR channels.
         Never logs plaintext passwords or tokens.
         """
-        # 1. Custom Callable or Dict Resolver
+        # 1. Custom Callable or Dict Resolver (takes precedence if configured)
         if callable(self.uri_resolver):
             return self.uri_resolver(secret_ref, camera_data)
         elif isinstance(self.uri_resolver, dict) and secret_ref:
             if secret_ref in self.uri_resolver:
                 return self.uri_resolver[secret_ref]
 
-        # 2. Environment Variable Resolution (e.g. secret_ref="CAM_01_URI")
+        # 2. DVR Channel Detection & Vendor-Specific Resolution
+        dvr_id = camera_data.get("dvr_device_id")
+        channel_number = camera_data.get("channel_number")
+        if dvr_id is not None and channel_number is not None:
+            try:
+                import sys
+                from pathlib import Path
+                server_path = str(Path(__file__).resolve().parents[2] / "server")
+                if server_path not in sys.path:
+                    sys.path.insert(0, server_path)
+
+                from app.services.rtsp_resolver import resolve_dvr_channel_rtsp
+
+                dvr_info = camera_data.get("dvr_device") or camera_data.get("dvr")
+                if not dvr_info:
+                    dvr_info = self.fetch_dvr_device(dvr_id)
+
+                if dvr_info:
+                    dvr_dict = dict(dvr_info)
+                    if "credential_secret_ref" not in dvr_dict or not dvr_dict["credential_secret_ref"]:
+                        dvr_dict["credential_secret_ref"] = secret_ref or camera_data.get("stream_secret_ref")
+
+                    target_stream_type = (
+                        camera_data.get("stream_variant")
+                        or camera_data.get("metadata", {}).get("stream_type")
+                        or "mainstream"
+                    )
+
+                    resolved = resolve_dvr_channel_rtsp(
+                        dvr=dvr_dict,
+                        channel=camera_data,
+                        stream_type=target_stream_type,
+                        credential_resolver=self.credential_resolver,
+                    )
+                    return resolved.connection_uri or resolved.safe_rtsp_url
+            except Exception as e:
+                logger.warning(
+                    "Could not resolve DVR RTSP URI via resolver for camera %s (DVR ID %s): %s. Falling back to env lookup.",
+                    camera_data.get("camera_code"),
+                    dvr_id,
+                    e,
+                )
+
+        # 3. Environment Variable Resolution (e.g. secret_ref="CAM_01_URI")
         if secret_ref:
             env_val = os.getenv(secret_ref)
             if env_val:
                 return env_val
 
-        # 3. Fallbacks based on camera code or stream type
+        # 4. Fallbacks based on camera code or stream type
         code = camera_data.get("camera_code", "cam")
         env_cam_code = os.getenv(f"RTSP_{code.upper()}_URI")
         if env_cam_code:
@@ -184,6 +241,9 @@ class BackendConfigClient:
                     role = c.get("camera_role", "general")
                     secret_ref = c.get("stream_secret_ref")
                     active_flag = c.get("is_active", True)
+                    dvr_id = c.get("dvr_device_id")
+                    channel_num = c.get("channel_number")
+                    stream_var = c.get("stream_variant", "mainstream")
 
                     stream_uri = self.resolve_stream_uri(secret_ref, c)
 
@@ -195,6 +255,9 @@ class BackendConfigClient:
                         location_id=loc_id,
                         camera_role=role,
                         is_active=active_flag,
+                        dvr_device_id=dvr_id,
+                        channel_number=channel_num,
+                        stream_variant=stream_var,
                     )
                     cameras.append(config)
                     logger.debug(

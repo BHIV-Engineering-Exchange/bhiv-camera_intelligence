@@ -78,6 +78,77 @@ class CameraStreamManager:
             logger.info("Registered camera %s (ID: %d)", config.camera_code, config.camera_id)
             return True
 
+    def add_dvr_camera(
+        self,
+        dvr: Any,
+        channel: Any,
+        stream_type: str = "mainstream",
+        credential_resolver: Any = None,
+        sampling_fps: float = 5.0,
+        queue_size: int | None = None,
+        reconnect_interval_seconds: float = 3.0,
+        max_reconnect_attempts: int = 0,
+        read_timeout_seconds: float = 5.0,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """
+        Register a DVR/NVR camera channel using the vendor-aware RTSP resolver.
+        Resolves vendor path dialects and credentials, then instantiates an independent RTSP worker.
+        """
+        import sys
+        from pathlib import Path
+        server_path = str(Path(__file__).resolve().parents[2] / "server")
+        if server_path not in sys.path:
+            sys.path.insert(0, server_path)
+
+        from app.services.rtsp_resolver import resolve_dvr_channel_rtsp
+
+        resolved = resolve_dvr_channel_rtsp(
+            dvr=dvr,
+            channel=channel,
+            stream_type=stream_type,
+            credential_resolver=credential_resolver,
+        )
+
+        channel_id = getattr(channel, "id", None) if hasattr(channel, "id") else channel.get("id")
+        channel_code = getattr(channel, "camera_code", None) if hasattr(channel, "camera_code") else channel.get("camera_code")
+        channel_name = getattr(channel, "name", None) if hasattr(channel, "name") else channel.get("name", str(channel_code))
+        location_id = getattr(dvr, "location_id", None) if hasattr(dvr, "location_id") else dvr.get("location_id", 0)
+        camera_role = getattr(channel, "camera_role", "general") if hasattr(channel, "camera_role") else channel.get("camera_role", "general")
+        is_active = getattr(channel, "is_active", True) if hasattr(channel, "is_active") else channel.get("is_active", True)
+
+        stream_uri = resolved.connection_uri or resolved.safe_rtsp_url
+
+        meta = dict(metadata or {})
+        meta.update({
+            "dvr_id": resolved.dvr_id,
+            "channel_number": resolved.channel_number,
+            "vendor_profile": resolved.vendor_profile,
+            "stream_type": resolved.stream_type,
+            "has_credential": resolved.has_credential_configured,
+        })
+
+        config = CameraConfig(
+            camera_id=int(channel_id),
+            camera_code=str(channel_code),
+            name=str(channel_name),
+            stream_uri=stream_uri,
+            location_id=int(location_id),
+            camera_role=str(camera_role),
+            sampling_fps=sampling_fps,
+            queue_size=queue_size or self.default_queue_size,
+            reconnect_interval_seconds=reconnect_interval_seconds,
+            max_reconnect_attempts=max_reconnect_attempts,
+            read_timeout_seconds=read_timeout_seconds,
+            is_active=bool(is_active),
+            dvr_device_id=resolved.dvr_id,
+            channel_number=resolved.channel_number,
+            stream_variant=resolved.stream_type,
+            metadata=meta,
+        )
+
+        return self.add_camera(config)
+
     def remove_camera(self, camera_id: int) -> bool:
         """Stop and remove a camera worker from the registry."""
         with self._lock:

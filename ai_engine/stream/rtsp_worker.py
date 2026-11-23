@@ -13,6 +13,7 @@ import numpy as np
 
 from ai_engine.stream.camera_config import CameraConfig, CameraStatus, StreamHealth
 from ai_engine.stream.frame_buffer import BoundedFrameBuffer, FrameItem
+from ai_engine.utils.security import sanitize_stream_uri
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ class RTSPStreamWorker:
             daemon=True,
         )
         self._thread.start()
-        logger.info("Started camera worker for %s (URI: %s)", self.config.camera_code, self.config.stream_uri)
+        logger.info("Started camera worker for %s (URI: %s)", self.config.camera_code, sanitize_stream_uri(self.config.stream_uri))
 
     def stop(self, timeout: float = 3.0):
         """Signal worker to stop and wait for thread termination."""
@@ -145,15 +146,16 @@ class RTSPStreamWorker:
                     pass
 
             if not self._cap.isOpened():
-                self._set_status(CameraStatus.OFFLINE, f"Failed to open video source: {self.config.stream_uri}")
+                self._set_status(CameraStatus.OFFLINE, f"Failed to open video source: {sanitize_stream_uri(self.config.stream_uri)}")
                 return False
 
             self._set_status(CameraStatus.ONLINE)
             logger.info("Successfully connected to camera %s", self.config.camera_code)
             return True
         except Exception as e:
-            self._set_status(CameraStatus.ERROR, f"Connection exception: {str(e)}")
-            logger.error("Exception opening camera %s: %s", self.config.camera_code, e)
+            sanitized_err = sanitize_stream_uri(str(e))
+            self._set_status(CameraStatus.ERROR, f"Connection exception: {sanitized_err}")
+            logger.error("Exception opening camera %s: %s", self.config.camera_code, sanitized_err)
             return False
 
     def _run_loop(self):

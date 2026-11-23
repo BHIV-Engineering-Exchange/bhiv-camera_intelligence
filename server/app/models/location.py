@@ -7,6 +7,7 @@ from app.database.session import Base
 if TYPE_CHECKING:
     from app.models.department import Department
     from app.models.camera import Camera
+    from app.models.dvr_device import DVRDevice
     from app.models.location_schedule import LocationSchedule
     from app.models.workstation_zone import WorkstationZone
     from app.models.employee import Employee
@@ -44,6 +45,9 @@ class Location(Base):
         back_populates="location"
     )
     cameras: Mapped[list["Camera"]] = relationship(
+        back_populates="location"
+    )
+    dvr_devices: Mapped[list["DVRDevice"]] = relationship(
         back_populates="location"
     )
     schedules: Mapped[list["LocationSchedule"]] = relationship(

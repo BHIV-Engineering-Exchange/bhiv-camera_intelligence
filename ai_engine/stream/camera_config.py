@@ -33,6 +33,9 @@ class CameraConfig:
     max_reconnect_attempts: int = 0  # 0 = infinite retry
     read_timeout_seconds: float = 5.0
     is_active: bool = True
+    dvr_device_id: int | None = None
+    channel_number: int | None = None
+    stream_variant: str = "mainstream"  # 'mainstream' or 'substream'
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -42,6 +45,8 @@ class CameraConfig:
             raise ValueError("queue_size must be positive")
         if self.read_timeout_seconds <= 0:
             raise ValueError("read_timeout_seconds must be positive")
+        if self.stream_variant not in ("mainstream", "substream"):
+            raise ValueError("stream_variant must be 'mainstream' or 'substream'")
 
 
 @dataclass

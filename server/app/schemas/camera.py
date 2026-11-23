@@ -126,6 +126,8 @@ class CameraResponse(BaseModel):
     camera_code: str
     name: str
     location_id: int
+    dvr_device_id: int | None = None
+    channel_number: int | None = None
     camera_role: str
     stream_type: str
     stream_secret_ref: str | None

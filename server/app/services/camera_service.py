@@ -136,6 +136,8 @@ def format_camera_detail(db: Session, camera: Camera) -> CameraDetailResponse:
         camera_code=camera.camera_code,
         name=camera.name,
         location_id=camera.location_id,
+        dvr_device_id=camera.dvr_device_id,
+        channel_number=camera.channel_number,
         camera_role=camera.camera_role,
         stream_type=camera.stream_type,
         stream_secret_ref=camera.stream_secret_ref,

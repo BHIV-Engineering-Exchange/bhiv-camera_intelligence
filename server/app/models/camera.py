@@ -4,8 +4,11 @@ from sqlalchemy import (
     String,
     Boolean,
     DateTime,
+    Integer,
     ForeignKey,
     CheckConstraint,
+    Index,
+    text,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -13,6 +16,7 @@ from app.database.session import Base
 
 if TYPE_CHECKING:
     from app.models.location import Location
+    from app.models.dvr_device import DVRDevice
     from app.models.workstation_zone import WorkstationZone
     from app.models.detection_event import DetectionEvent
     from app.models.alert import Alert
@@ -33,6 +37,21 @@ class Camera(Base):
             "connection_status IN ('online', 'offline', 'degraded', 'unknown')",
             name="ck_camera_connection_status",
         ),
+        CheckConstraint(
+            "channel_number IS NULL OR channel_number > 0",
+            name="ck_camera_channel_number_positive",
+        ),
+        CheckConstraint(
+            "((dvr_device_id IS NULL AND channel_number IS NULL) OR (dvr_device_id IS NOT NULL AND channel_number IS NOT NULL))",
+            name="ck_camera_dvr_channel_pair",
+        ),
+        Index(
+            "uq_camera_dvr_channel",
+            "dvr_device_id",
+            "channel_number",
+            unique=True,
+            postgresql_where=text("dvr_device_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -44,6 +63,14 @@ class Camera(Base):
         ForeignKey("locations.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
+    )
+    dvr_device_id: Mapped[int | None] = mapped_column(
+        ForeignKey("dvr_devices.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    channel_number: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
     )
     camera_role: Mapped[str] = mapped_column(
         String(32), nullable=False, server_default="general"
@@ -77,6 +104,9 @@ class Camera(Base):
 
     # Relationships
     location: Mapped["Location"] = relationship(
+        back_populates="cameras"
+    )
+    dvr_device: Mapped["DVRDevice | None"] = relationship(
         back_populates="cameras"
     )
     workstation_zones: Mapped[list["WorkstationZone"]] = relationship(

@@ -1,4 +1,5 @@
 from app.models.location import Location
+from app.models.dvr_device import DVRDevice
 from app.models.department import Department
 from app.models.role import Role, employee_roles
 from app.models.user import User, user_locations
@@ -14,6 +15,7 @@ from app.models.alert import Alert
 
 __all__ = [
     "Location",
+    "DVRDevice",
     "Department",
     "Role",
     "employee_roles",
