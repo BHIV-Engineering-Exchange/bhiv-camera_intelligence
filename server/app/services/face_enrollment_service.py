@@ -1,15 +1,18 @@
 import logging
+import math
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 
 from app.models.employee_face_embedding import EmployeeFaceEmbedding
 from app.models.employee import Employee
-from app.models.user import User
+from app.models.user import User, user_locations
 from app.schemas.face_enrollment import (
     FaceEnrollmentCreate,
     FaceEnrollmentResponse,
     FaceEnrollmentDetailResponse,
+    EdgeFaceTemplateItem,
+    EdgeFaceTemplateSyncResponse,
 )
 from app.core.permissions import SystemRole, has_minimum_role
 from app.api.deps import has_location_access
@@ -326,4 +329,144 @@ def set_primary_face_template(
     db.refresh(embedding)
     logger.info("Set face enrollment ID %d as primary template for employee ID %d", embedding.id, embedding.employee_id)
     return embedding
+
+
+def list_active_templates_for_edge_sync(
+    db: Session,
+    user: User,
+    location_id: int | None = None,
+    model_name: str | None = "auraface_v1_glintr100",
+    model_version: str | None = None,
+) -> EdgeFaceTemplateSyncResponse:
+    """
+    Retrieve active enrolled employee face templates for trusted Edge AI synchronization.
+    - Requires operator or higher role.
+    - Enforces location RBAC scoping for non-super_admin users.
+    - Returns only active primary templates belonging to active 'enrolled' employees.
+    - Never logs raw embedding vectors.
+    """
+    if not has_minimum_role(user.system_role, SystemRole.OPERATOR.value):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operator or higher privileges required for edge template synchronization.",
+        )
+
+    if location_id is not None:
+        if not has_location_access(db=db, user=user, location_id=location_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: You are not authorized for location ID {location_id}.",
+            )
+
+    query = (
+        db.query(EmployeeFaceEmbedding, Employee)
+        .join(Employee, Employee.id == EmployeeFaceEmbedding.employee_id)
+        .filter(
+            EmployeeFaceEmbedding.is_active == True,
+            EmployeeFaceEmbedding.is_template == True,
+            Employee.is_active == True,
+            Employee.enrollment_status == "enrolled",
+        )
+    )
+
+    if location_id is not None:
+        query = query.filter(Employee.location_id == location_id)
+    elif user.system_role != SystemRole.SUPER_ADMIN.value:
+        assigned_loc_ids = [
+            row[0]
+            for row in db.query(user_locations.c.location_id)
+            .filter(user_locations.c.user_id == user.id)
+            .all()
+        ]
+        if not assigned_loc_ids:
+            return EdgeFaceTemplateSyncResponse(
+                model_name=model_name.strip() if model_name and model_name.strip() else None,
+                total=0,
+                items=[],
+            )
+        query = query.filter(Employee.location_id.in_(assigned_loc_ids))
+
+    clean_model_name = model_name.strip() if model_name and model_name.strip() else None
+    if clean_model_name:
+        query = query.filter(
+            func.lower(EmployeeFaceEmbedding.model_name) == clean_model_name.lower()
+        )
+
+    clean_model_version = (
+        model_version.strip() if model_version and model_version.strip() else None
+    )
+    if clean_model_version:
+        query = query.filter(
+            func.lower(EmployeeFaceEmbedding.model_version) == clean_model_version.lower()
+        )
+
+    rows = (
+        query.order_by(
+            EmployeeFaceEmbedding.employee_id.asc(),
+            EmployeeFaceEmbedding.updated_at.desc(),
+            EmployeeFaceEmbedding.id.desc(),
+        )
+        .all()
+    )
+
+    items: list[EdgeFaceTemplateItem] = []
+    seen_employees: set[int] = set()
+
+    for embedding_row, emp in rows:
+        if emp.id in seen_employees:
+            continue
+
+        raw_vec = embedding_row.embedding
+        if not isinstance(raw_vec, (list, tuple)) or len(raw_vec) != 512:
+            logger.warning(
+                "Skipping template ID %d for employee ID %d due to invalid dimension.",
+                embedding_row.id,
+                emp.id,
+            )
+            continue
+
+        try:
+            float_vec = [float(x) for x in raw_vec]
+        except (TypeError, ValueError):
+            logger.warning(
+                "Skipping template ID %d for employee ID %d due to non-numeric embedding.",
+                embedding_row.id,
+                emp.id,
+            )
+            continue
+
+        if any(math.isnan(x) or math.isinf(x) for x in float_vec):
+            logger.warning(
+                "Skipping template ID %d for employee ID %d due to NaN/Inf values.",
+                embedding_row.id,
+                emp.id,
+            )
+            continue
+
+        seen_employees.add(emp.id)
+        items.append(
+            EdgeFaceTemplateItem(
+                template_id=embedding_row.id,
+                employee_id=emp.id,
+                employee_code=emp.employee_code,
+                employee_name=emp.full_name,
+                location_id=emp.location_id,
+                model_name=embedding_row.model_name,
+                model_version=embedding_row.model_version,
+                embedding_dim=len(float_vec),
+                embedding=float_vec,
+                updated_at=embedding_row.updated_at,
+            )
+        )
+
+    logger.info(
+        "Edge template sync served %d active templates to user ID %d.",
+        len(items),
+        user.id,
+    )
+    return EdgeFaceTemplateSyncResponse(
+        model_name=clean_model_name,
+        total=len(items),
+        items=items,
+    )
 

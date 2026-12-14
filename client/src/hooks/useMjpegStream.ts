@@ -48,6 +48,7 @@ export function useMjpegStream({
   // Object URL cleanup ref to prevent memory leak
   const prevUrlRef = useRef<string | null>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
+  const lastFrameTsRef = useRef<number | null>(null)
 
   // FPS measurement counters
   const frameCountWindowRef = useRef<number>(0)
@@ -86,12 +87,14 @@ export function useMjpegStream({
   }, [cameraId, quality, cleanupUrls])
 
   useEffect(() => {
-    // If no camera or token, or disabled, abort any active stream
+    // If no camera or token, or disabled, abort any active stream and release blob URLs
     if (!cameraId || !token || !enabled) {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort()
         abortControllerRef.current = null
       }
+      cleanupUrls()
+      lastFrameTsRef.current = null
       return
     }
 
@@ -100,8 +103,24 @@ export function useMjpegStream({
 
     frameCountWindowRef.current = 0
     lastFpsCalcTimeRef.current = performance.now()
+    lastFrameTsRef.current = null
 
     const streamUrl = cameraService.getStreamUrl(cameraId, fps, quality)
+
+    const staleTimer = window.setInterval(() => {
+      if (
+        lastFrameTsRef.current !== null &&
+        Date.now() - lastFrameTsRef.current > 5000
+      ) {
+        // Never present stale frames (>5s old) as live
+        cleanupUrls()
+        lastFrameTsRef.current = null
+        setCurrentFrameUrl(null)
+        setIsStreaming(false)
+        setMeasuredFps(0)
+        setError('Stream stale: No fresh frames received from Edge Ingestion Service.')
+      }
+    }, 1000)
 
     async function startStream() {
       setIsLoading(true)
@@ -139,6 +158,10 @@ export function useMjpegStream({
             }
           }
           setError(errorDetail)
+          cleanupUrls()
+          lastFrameTsRef.current = null
+          setCurrentFrameUrl(null)
+          setMeasuredFps(0)
           setIsLoading(false)
           setIsStreaming(false)
           return
@@ -218,7 +241,9 @@ export function useMjpegStream({
               prevUrlRef.current = frameUrl
 
               setCurrentFrameUrl(frameUrl)
-              setLastFrameTimestamp(Date.now())
+              const frameNow = Date.now()
+              lastFrameTsRef.current = frameNow
+              setLastFrameTimestamp(frameNow)
               setTotalFrames((prev) => prev + 1)
 
               if (!firstFrameReceived) {
@@ -240,11 +265,19 @@ export function useMjpegStream({
             }
           }
         }
+        if (!abortController.signal.aborted) {
+          setIsStreaming(false)
+          setMeasuredFps(0)
+        }
       } catch (err: any) {
         if (abortController.signal.aborted) {
           // Normal teardown / unmount
           return
         }
+        cleanupUrls()
+        lastFrameTsRef.current = null
+        setCurrentFrameUrl(null)
+        setMeasuredFps(0)
         setError(err.message || 'Stream interrupted or network connection dropped')
         setIsLoading(false)
         setIsStreaming(false)
@@ -256,23 +289,28 @@ export function useMjpegStream({
     startStream()
 
     return () => {
+      window.clearInterval(staleTimer)
       abortController.abort()
       cleanupUrls()
     }
   }, [cameraId, token, enabled, fps, quality, retryTrigger, cleanupUrls])
 
-  const effectiveIsLoading = Boolean(cameraId && token && enabled) && isLoading
-  const effectiveIsStreaming = Boolean(cameraId && token && enabled) && isStreaming
+  const streamActive = Boolean(cameraId && token && enabled)
+  const effectiveIsLoading = streamActive && isLoading
+  const effectiveIsStreaming = streamActive && isStreaming
+  const effectiveFrameUrl = streamActive ? currentFrameUrl : null
+  const effectiveFps = streamActive ? measuredFps : 0
+  const effectiveLastFrameTimestamp = streamActive ? lastFrameTimestamp : null
 
   return {
-    currentFrameUrl,
+    currentFrameUrl: effectiveFrameUrl,
     isLoading: effectiveIsLoading,
     isStreaming: effectiveIsStreaming,
-    error,
-    errorCode,
-    fps: measuredFps,
+    error: streamActive ? error : null,
+    errorCode: streamActive ? errorCode : null,
+    fps: effectiveFps,
     totalFrames,
-    lastFrameTimestamp,
+    lastFrameTimestamp: effectiveLastFrameTimestamp,
     reconnect,
     takeSnapshot,
   }

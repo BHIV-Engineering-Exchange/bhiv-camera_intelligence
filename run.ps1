@@ -75,6 +75,10 @@ function Invoke-Help {
     Write-Header "Camera Intelligence -- Master Command Runner"
     Write-Host "Usage: .\run.ps1 <command> [options]`n" -ForegroundColor White
 
+    Write-Host "--- QUICK START ---" -ForegroundColor Yellow
+    Write-Host "  start                 Start Postgres, Backend (8000), Frontend (5173), and Edge AI (8001) in separate windows"
+    Write-Host "  edge                  Start AI Edge Ingestion Service (http://127.0.0.1:8001) with edge authentication"
+    Write-Host ""
     Write-Host "--- BACKEND COMMANDS ---" -ForegroundColor Yellow
     Write-Host "  backend               Start FastAPI Uvicorn dev server (http://127.0.0.1:8000)"
     Write-Host "  backend-prod          Start FastAPI Uvicorn production server (multiple workers)"
@@ -122,6 +126,67 @@ function Invoke-Help {
     Write-Host "  docker-pg-start       Start standalone PostgreSQL container on port 5432"
     Write-Host "  docker-pg-stop        Stop standalone PostgreSQL container"
     Write-Host ""
+}
+
+function Invoke-StartAll {
+    Write-Header "Starting Full Camera Intelligence Stack"
+
+    # 1. Ensure Docker PostgreSQL container is running (if present)
+    $pgExists = docker ps -a --filter "name=^/camera_intelligence_pg$" --format "{{.Names}}" 2>$null
+    if ($pgExists -eq "camera_intelligence_pg") {
+        $pgRunning = docker ps --filter "name=^/camera_intelligence_pg$" --format "{{.Names}}" 2>$null
+        if ($pgRunning -ne "camera_intelligence_pg") {
+            Write-Info "Starting Docker PostgreSQL container (camera_intelligence_pg)..."
+            docker start camera_intelligence_pg | Out-Null
+            Start-Sleep -Seconds 2
+        } else {
+            Write-Success "Docker PostgreSQL container is already running."
+        }
+    }
+
+    # 2. Start Backend API (port 8000) in a new terminal window if not already listening
+    $backendUp = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
+    if (-not $backendUp) {
+        Write-Info "Launching FastAPI Backend window (http://127.0.0.1:8000)..."
+        Start-Process powershell -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "Set-Location '$RootDir'; .\run.ps1 backend"
+    } else {
+        Write-Success "Backend is already listening on port 8000."
+    }
+
+    # 3. Start Frontend (port 5173) in a new terminal window if not already listening
+    $frontendUp = Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyContinue
+    if (-not $frontendUp) {
+        Write-Info "Launching Frontend Vite window (http://localhost:5173)..."
+        Start-Process powershell -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "Set-Location '$RootDir'; .\run.ps1 frontend"
+    } else {
+        Write-Success "Frontend is already listening on port 5173."
+    }
+
+    # 4. Start AI Edge Service (port 8001) in a new terminal window if ai_engine/.venv exists
+    $edgeUp = Get-NetTCPConnection -LocalPort 8001 -State Listen -ErrorAction SilentlyContinue
+    if (-not $edgeUp -and (Test-Path $AIVenvPy)) {
+        Write-Info "Launching AI Edge Ingestion window (http://127.0.0.1:8001)..."
+        $edgeEmail = if ($env:EDGE_SERVICE_EMAIL) { $env:EDGE_SERVICE_EMAIL } else { "admin@cameraintelligence.com" }
+        $edgePass = if ($env:EDGE_SERVICE_PASSWORD) { $env:EDGE_SERVICE_PASSWORD } else { "admin123" }
+        Start-Process powershell -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "Set-Location '$RootDir'; `$env:EDGE_SERVICE_EMAIL='$edgeEmail'; `$env:EDGE_SERVICE_PASSWORD='$edgePass'; .\ai_engine\.venv\Scripts\python.exe start_edge.py"
+    } elseif ($edgeUp) {
+        Write-Success "AI Edge Service is already listening on port 8001."
+    }
+
+    Write-Success "Startup commands issued. Open http://localhost:5173/login once windows finish initializing."
+}
+
+function Invoke-Edge {
+    Write-Header "Starting AI Edge Ingestion Service"
+    if (-not (Test-Path $AIVenvPy)) {
+        Write-ErrorMsg "AI Engine Python executable not found at $AIVenvPy"
+        exit 1
+    }
+    if (-not $env:EDGE_SERVICE_EMAIL) { $env:EDGE_SERVICE_EMAIL = "admin@cameraintelligence.com" }
+    if (-not $env:EDGE_SERVICE_PASSWORD) { $env:EDGE_SERVICE_PASSWORD = "admin123" }
+    Write-Info "Frame Access Bridge running at: http://127.0.0.1:8001"
+    Write-Info "Press Ctrl+C to stop the Edge service.`n"
+    & $AIPy (Join-Path $RootDir "start_edge.py") @ArgsList
 }
 
 function Invoke-Backend {
@@ -504,6 +569,10 @@ function Invoke-DockerPgStop {
 # MAIN DISPATCHER
 # -------------------------------------------------------------
 switch ($Command.ToLower()) {
+    "start"             { Invoke-StartAll }
+    "start-all"         { Invoke-StartAll }
+    "dev"               { Invoke-StartAll }
+    "edge"              { Invoke-Edge }
     "backend"           { Invoke-Backend }
     "backend-prod"      { Invoke-BackendProd }
     "backend-health"    { Invoke-BackendHealth }

@@ -166,3 +166,39 @@ class CameraHeartbeatBatch(BaseModel):
     items: list[CameraHeartbeatBatchItem] = Field(..., max_length=100)
 
 
+class WebcamPreferencesUpdate(BaseModel):
+    consent_granted: bool | None = None
+    auto_start_enabled: bool | None = None
+
+
+class WebcamRuntimeStatus(BaseModel):
+    camera_id: int
+    camera_code: str
+    name: str | None = None
+    status: str = "stopped"
+    is_active: bool = True
+    is_capturing: bool = False
+    fps_captured: float = 0.0
+    last_frame_age_seconds: float | None = None
+    last_error: str | None = None
+
+
+class WebcamPreferencesResponse(BaseModel):
+    consent_granted: bool
+    auto_start_enabled: bool
+    updated_at: str | None = None
+    edge_online: bool = False
+    webcams: list[WebcamRuntimeStatus] = []
+
+
+class CameraStartRequest(BaseModel):
+    grant_consent: bool = False
+
+
+class CameraControlResponse(BaseModel):
+    status: str
+    camera_id: int
+    camera_code: str | None = None
+    detail: str | None = None
+
+

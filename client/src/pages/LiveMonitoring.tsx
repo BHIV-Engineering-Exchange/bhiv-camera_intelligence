@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Video, Plus, Camera as CameraIcon } from 'lucide-react'
+import { Video, Plus, Camera as CameraIcon, ShieldCheck, Square, Play, PowerOff } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { cn } from '@/lib/utils'
 import { cameraService } from '@/services/cameraService'
@@ -51,7 +51,7 @@ export const LiveMonitoring: React.FC = () => {
   const [isSelectorOpen, setIsSelectorOpen] = useState<boolean>(false)
   const [isGridFullscreen, setIsGridFullscreen] = useState<boolean>(false)
 
-  // Query genuine registered cameras
+  // Query genuine registered cameras (poll every 5s for accurate heartbeat & connection status)
   const {
     data: cameraData,
     isLoading: isCamerasLoading,
@@ -60,7 +60,7 @@ export const LiveMonitoring: React.FC = () => {
   } = useQuery({
     queryKey: ['cameras', 'live-monitoring'],
     queryFn: () => cameraService.getCameras({ page: 1, size: 100 }),
-    refetchInterval: 30000,
+    refetchInterval: 5000,
   })
 
   // Query genuine locations
@@ -71,6 +71,105 @@ export const LiveMonitoring: React.FC = () => {
   })
 
   const cameras: Camera[] = useMemo(() => cameraData?.items || [], [cameraData])
+  const webcamCameras = useMemo(
+    () => cameras.filter((c) => c.stream_type === 'webcam' && c.is_active),
+    [cameras]
+  )
+  const hasWebcam = webcamCameras.length > 0
+
+  const { data: webcamPrefs, refetch: refetchWebcamPrefs } = useQuery({
+    queryKey: ['webcam-preferences'],
+    queryFn: () => cameraService.getWebcamPreferences(),
+    enabled: hasWebcam,
+    refetchInterval: 5000,
+  })
+
+  const [isWebcamMutating, setIsWebcamMutating] = useState(false)
+  const [webcamActionError, setWebcamActionError] = useState<string | null>(null)
+
+  const activeCapturingWebcams = useMemo(
+    () => (webcamPrefs?.webcams || []).filter((w) => w.is_capturing),
+    [webcamPrefs]
+  )
+
+  const handleGrantWebcamConsent = async (enableAutoStart: boolean) => {
+    setIsWebcamMutating(true)
+    setWebcamActionError(null)
+    try {
+      await cameraService.updateWebcamPreferences({
+        consent_granted: true,
+        auto_start_enabled: enableAutoStart,
+      })
+      if (!enableAutoStart) {
+        for (const cam of webcamCameras) {
+          await cameraService.startCamera(cam.id, true)
+        }
+      }
+      await Promise.all([refetchWebcamPrefs(), refetchCameras()])
+    } catch (err: any) {
+      setWebcamActionError(err.response?.data?.detail || 'Failed to update webcam consent.')
+    } finally {
+      setIsWebcamMutating(false)
+    }
+  }
+
+  const handleToggleAutoStart = async () => {
+    if (!webcamPrefs) return
+    setIsWebcamMutating(true)
+    setWebcamActionError(null)
+    try {
+      await cameraService.updateWebcamPreferences({
+        auto_start_enabled: !webcamPrefs.auto_start_enabled,
+      })
+      await Promise.all([refetchWebcamPrefs(), refetchCameras()])
+    } catch (err: any) {
+      setWebcamActionError(err.response?.data?.detail || 'Failed to toggle webcam auto-start.')
+    } finally {
+      setIsWebcamMutating(false)
+    }
+  }
+
+  const handleRevokeWebcamConsent = async () => {
+    setIsWebcamMutating(true)
+    setWebcamActionError(null)
+    try {
+      await cameraService.updateWebcamPreferences({
+        consent_granted: false,
+        auto_start_enabled: false,
+      })
+      await Promise.all([refetchWebcamPrefs(), refetchCameras()])
+    } catch (err: any) {
+      setWebcamActionError(err.response?.data?.detail || 'Failed to revoke webcam consent.')
+    } finally {
+      setIsWebcamMutating(false)
+    }
+  }
+
+  const handleStartCamera = async (cameraId: number) => {
+    setIsWebcamMutating(true)
+    setWebcamActionError(null)
+    try {
+      await cameraService.startCamera(cameraId, Boolean(webcamPrefs?.consent_granted))
+      await Promise.all([refetchWebcamPrefs(), refetchCameras()])
+    } catch (err: any) {
+      setWebcamActionError(err.response?.data?.detail || 'Failed to start camera capture.')
+    } finally {
+      setIsWebcamMutating(false)
+    }
+  }
+
+  const handleStopCamera = async (cameraId: number) => {
+    setIsWebcamMutating(true)
+    setWebcamActionError(null)
+    try {
+      await cameraService.stopCamera(cameraId)
+      await Promise.all([refetchWebcamPrefs(), refetchCameras()])
+    } catch (err: any) {
+      setWebcamActionError(err.response?.data?.detail || 'Failed to stop camera capture.')
+    } finally {
+      setIsWebcamMutating(false)
+    }
+  }
 
   // Map location IDs to names
   const locationMap = useMemo(() => {
@@ -203,6 +302,12 @@ export const LiveMonitoring: React.FC = () => {
 
         {/* Global Live Summary */}
         <div className="flex items-center gap-3">
+          {activeCapturingWebcams.length > 0 && (
+            <div className="flex items-center gap-2 px-3 py-1 rounded-lg bg-rose-600/20 border border-rose-500/40 text-xs font-semibold text-rose-300">
+              <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+              <span>WEBCAM LIVE / RECORDING</span>
+            </div>
+          )}
           <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131924] border border-[#232d3f] text-xs">
             <span className="flex items-center gap-1.5 font-medium text-slate-300">
               <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -243,6 +348,114 @@ export const LiveMonitoring: React.FC = () => {
             totalAssignedTiles={assignedCount}
             totalAvailableCameras={cameras.length}
           />
+
+          {/* Explicit Webcam Consent & Capture Controls (Edge Ingestion Pipeline) */}
+          {hasWebcam && webcamPrefs && !webcamPrefs.consent_granted && (
+            <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/20 text-amber-300">
+                  <ShieldCheck className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-amber-200">
+                    Webcam Capture Consent Required
+                  </h2>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    A local webcam sensor ({webcamCameras.map((c) => c.camera_code).join(', ')}) is registered.
+                    Capture runs through the Edge AI Ingestion pipeline and will not activate without your consent.
+                  </p>
+                  {webcamActionError && (
+                    <p className="text-xs text-rose-400 mt-1">{webcamActionError}</p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => handleGrantWebcamConsent(true)}
+                  disabled={isWebcamMutating}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Allow &amp; Enable Auto-Start
+                </button>
+                <button
+                  onClick={() => handleGrantWebcamConsent(false)}
+                  disabled={isWebcamMutating}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors disabled:opacity-50"
+                >
+                  Allow This Session Only
+                </button>
+              </div>
+            </div>
+          )}
+
+          {hasWebcam && webcamPrefs && webcamPrefs.consent_granted && (
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl border border-[#1e2633] bg-[#0c1017] px-4 py-2.5">
+              <div className="flex items-center gap-3 flex-wrap">
+                {activeCapturingWebcams.length > 0 ? (
+                  <span className="inline-flex items-center gap-2 rounded-md bg-rose-600/20 border border-rose-500/40 px-2.5 py-1 text-xs font-bold text-rose-300">
+                    <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                    LIVE / RECORDING ({activeCapturingWebcams.map((w) => w.camera_code).join(', ')})
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-2 rounded-md bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-300">
+                    <span className="h-2 w-2 rounded-full bg-slate-500" />
+                    WEBCAM STOPPED
+                  </span>
+                )}
+                <span className="text-xs text-slate-400">
+                  Auto-Start on launch:{' '}
+                  <strong className={webcamPrefs.auto_start_enabled ? 'text-emerald-400' : 'text-amber-400'}>
+                    {webcamPrefs.auto_start_enabled ? 'ENABLED' : 'DISABLED'}
+                  </strong>
+                </span>
+                {webcamActionError && (
+                  <span className="text-xs text-rose-400">{webcamActionError}</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {activeCapturingWebcams.length > 0 ? (
+                  <button
+                    onClick={() => {
+                      activeCapturingWebcams.forEach((w) => handleStopCamera(w.camera_id))
+                    }}
+                    disabled={isWebcamMutating}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-50"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    Stop Camera
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      if (webcamCameras[0]) handleStartCamera(webcamCameras[0].id)
+                    }}
+                    disabled={isWebcamMutating || webcamCameras.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-50"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                    Start Webcam
+                  </button>
+                )}
+                <button
+                  onClick={handleToggleAutoStart}
+                  disabled={isWebcamMutating}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#232d3f] bg-[#131924] hover:bg-[#1a2232] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors disabled:opacity-50"
+                >
+                  {webcamPrefs.auto_start_enabled ? 'Disable Auto-Start' : 'Enable Auto-Start'}
+                </button>
+                <button
+                  onClick={handleRevokeWebcamConsent}
+                  disabled={isWebcamMutating}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition-colors disabled:opacity-50"
+                  title="Revoke webcam permission and stop capture"
+                >
+                  <PowerOff className="h-3.5 w-3.5" />
+                  Revoke Consent
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Zero Cameras Registered in DB Notice */}
           {!isCamerasLoading && cameras.length === 0 && (
@@ -299,6 +512,8 @@ export const LiveMonitoring: React.FC = () => {
                 }
 
                 // Assigned Camera Tile
+                const isWebcamTile = camera.stream_type === 'webcam'
+                const tileStreamEnabled = !isWebcamTile || Boolean(webcamPrefs?.consent_granted)
                 return (
                   <CameraTile
                     key={`cam-tile-${camera.id}-${slotIndex}`}
@@ -307,6 +522,10 @@ export const LiveMonitoring: React.FC = () => {
                     isSelected={selectedCameraForFocus === camera.id}
                     onSelect={() => setSelectedCameraForFocus(camera.id)}
                     onRemove={() => handleAssignToSlot(slotIndex, null)}
+                    onStartCamera={handleStartCamera}
+                    onStopCamera={handleStopCamera}
+                    isControlling={isWebcamMutating}
+                    streamEnabled={tileStreamEnabled}
                   />
                 )
               })}

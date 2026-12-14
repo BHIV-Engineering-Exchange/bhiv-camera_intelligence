@@ -5,6 +5,7 @@ from FastAPI backend REST endpoints to keep edge AI pipelines synchronized.
 """
 
 import logging
+import math
 import os
 from typing import Any, Callable
 import requests
@@ -47,6 +48,11 @@ class BackendConfigClient:
         self.request_adapter = request_adapter
         self.credential_resolver = credential_resolver
         self._dvr_cache: dict[int, dict[str, Any]] = {}
+        self._last_employee_names: dict[str, str] = {}
+
+    @property
+    def last_employee_names(self) -> dict[str, str]:
+        return dict(self._last_employee_names)
 
     def _get_headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -97,7 +103,11 @@ class BackendConfigClient:
         url = f"{self.base_url}{path}"
 
         if self.request_adapter is not None:
-            return self.request_adapter("GET", url, headers=self._get_headers(), json=params)
+            try:
+                return self.request_adapter("GET", url, headers=self._get_headers(), json=params)
+            except Exception as e:
+                logger.error("Request adapter error during GET %s: %s", path, e)
+                return None
 
         if not self.auth_token and self.email and self.password:
             self.login()
@@ -244,6 +254,7 @@ class BackendConfigClient:
                     dvr_id = c.get("dvr_device_id")
                     channel_num = c.get("channel_number")
                     stream_var = c.get("stream_variant", "mainstream")
+                    cam_stream_type = c.get("stream_type", "rtsp")
 
                     stream_uri = self.resolve_stream_uri(secret_ref, c)
 
@@ -254,6 +265,7 @@ class BackendConfigClient:
                         stream_uri=stream_uri,
                         location_id=loc_id,
                         camera_role=role,
+                        stream_type=cam_stream_type,
                         is_active=active_flag,
                         dvr_device_id=dvr_id,
                         channel_number=channel_num,
@@ -348,6 +360,145 @@ class BackendConfigClient:
 
         logger.info("Successfully synchronized %d workstation zones from backend API.", len(zones))
         return zones
+
+    def fetch_face_templates(
+        self,
+        location_id: int | None = None,
+        model_name: str = "auraface_v1_glintr100",
+        model_version: str | None = None,
+        expected_dim: int = 512,
+    ) -> dict[str, list[float]] | None:
+        """
+        Fetch active enrolled employee face templates from backend edge-sync API.
+
+        Returns:
+            - dict[employee_id_str, embedding_512d] on a valid response (including {} if 0 active templates).
+            - None if the backend API request fails or returns a malformed response envelope,
+              allowing callers to preserve the last valid in-memory template cache.
+        """
+        params: dict[str, Any] = {}
+        if location_id is not None:
+            params["location_id"] = location_id
+        if model_name:
+            params["model_name"] = model_name
+        if model_version:
+            params["model_version"] = model_version
+
+        data = self._http_get("/api/v1/face-enrollments/edge-sync", params=params or None)
+        if not isinstance(data, dict):
+            logger.warning("Face template sync failed or returned non-dict payload.")
+            return None
+
+        items = data.get("items")
+        if not isinstance(items, list):
+            logger.warning("Face template sync returned malformed envelope (missing 'items' list).")
+            return None
+
+        expected_model_lower = model_name.strip().lower() if model_name else None
+        templates: dict[str, list[float]] = {}
+        self._last_employee_names = {}
+        skipped = 0
+
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+
+            raw_emp_id = item.get("employee_id")
+            if isinstance(raw_emp_id, bool) or raw_emp_id is None:
+                skipped += 1
+                continue
+            try:
+                emp_id_int = int(raw_emp_id)
+                if emp_id_int <= 0:
+                    raise ValueError("employee_id must be positive")
+            except (TypeError, ValueError):
+                skipped += 1
+                continue
+
+            # Validate optional activation flags if present
+            if item.get("is_active") is False or item.get("is_template") is False:
+                skipped += 1
+                continue
+            emp_status = item.get("enrollment_status")
+            if emp_status is not None and str(emp_status).strip().lower() != "enrolled":
+                skipped += 1
+                continue
+
+            item_model = str(item.get("model_name") or "").strip().lower()
+            if expected_model_lower and item_model != expected_model_lower:
+                logger.warning(
+                    "Skipping face template for employee %d: incompatible model '%s' (expected '%s').",
+                    emp_id_int,
+                    item.get("model_name"),
+                    model_name,
+                )
+                skipped += 1
+                continue
+
+            declared_dim = item.get("embedding_dim")
+            if declared_dim is not None:
+                if isinstance(declared_dim, bool) or declared_dim != expected_dim:
+                    logger.warning(
+                        "Skipping face template for employee %d: incompatible embedding_dim %s.",
+                        emp_id_int,
+                        declared_dim,
+                    )
+                    skipped += 1
+                    continue
+
+            vec = item.get("embedding")
+            if not isinstance(vec, (list, tuple)) or len(vec) != expected_dim:
+                logger.warning(
+                    "Skipping face template for employee %d: invalid vector length.",
+                    emp_id_int,
+                )
+                skipped += 1
+                continue
+
+            float_vec: list[float] = []
+            norm_sq = 0.0
+            valid_vec = True
+            for val in vec:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    valid_vec = False
+                    break
+                fval = float(val)
+                if not math.isfinite(fval):
+                    valid_vec = False
+                    break
+                float_vec.append(fval)
+                norm_sq += fval * fval
+
+            if not valid_vec:
+                logger.warning(
+                    "Skipping face template for employee %d: non-numeric or non-finite embedding.",
+                    emp_id_int,
+                )
+                skipped += 1
+                continue
+
+            norm = math.sqrt(norm_sq)
+            if not (0.95 <= norm <= 1.05):
+                logger.warning(
+                    "Skipping face template for employee %d: unnormalized vector (norm=%.4f).",
+                    emp_id_int,
+                    norm,
+                )
+                skipped += 1
+                continue
+
+            templates[str(emp_id_int)] = float_vec
+            emp_name = item.get("employee_name")
+            if isinstance(emp_name, str) and emp_name.strip():
+                self._last_employee_names[str(emp_id_int)] = emp_name.strip()
+
+        logger.info(
+            "Synchronized %d valid employee face templates from backend API (skipped=%d).",
+            len(templates),
+            skipped,
+        )
+        return templates
 
     def sync_all(
         self,

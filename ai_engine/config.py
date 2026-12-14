@@ -34,12 +34,21 @@ RETINAFACE_THIRD_PARTY_DIR = AI_ENGINE_DIR / "third_party" / "retinaface-pytorch
 DEFAULT_TEMPLATE_PATH = PROJECT_ROOT / "runs" / "employee_enrollment" / "employee_templates.npz"
 
 # Validated Detection & Recognition Thresholds (from docs/handover/AI_ENGINE_GUIDE.md)
-PERSON_CONFIDENCE_THRESHOLD = 0.45
+PERSON_CONFIDENCE_THRESHOLD = 0.35
+PERSON_NMS_IOU_THRESHOLD = 0.50
+PERSON_MIN_WIDTH_PIXELS = 24
+PERSON_MIN_HEIGHT_PIXELS = 28
 PERSON_CLASS_ID = 0  # COCO class 0: Person
 
 FACE_CONFIDENCE_THRESHOLD = 0.60
 FACE_NMS_THRESHOLD = 0.40
 FACE_MIN_SIZE_PIXELS = 24  # Minimum width/height for face landmarking
+
+# Person Re-Identification (Probabilistic Appearance Matching) Thresholds
+REID_MATCH_THRESHOLD = 0.76
+REID_AMBIGUOUS_THRESHOLD = 0.68
+REID_MIN_MARGIN = 0.05
+TRACK_FACE_RETENTION_SECONDS = 30.0
 
 # Biometric Verification Decision Boundaries
 COSINE_MATCH_THRESHOLD = 0.60     # S >= 0.60: Genuine employee match

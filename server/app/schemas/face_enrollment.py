@@ -125,3 +125,24 @@ class FaceEnrollmentDetailResponse(FaceEnrollmentResponse):
     department_name: str | None = None
     enrolled_by_user_name: str | None = None
 
+
+class EdgeFaceTemplateItem(BaseModel):
+    """Scoped biometric template payload delivered strictly to authenticated Edge AI workers."""
+    template_id: int
+    employee_id: int
+    employee_code: str | None = None
+    employee_name: str | None = None
+    location_id: int | None = None
+    model_name: str
+    model_version: str
+    embedding_dim: int = 512
+    embedding: list[float]
+    updated_at: datetime
+
+
+class EdgeFaceTemplateSyncResponse(BaseModel):
+    """Response wrapper for Edge AI face template synchronization."""
+    model_name: str | None = None
+    total: int
+    items: list[EdgeFaceTemplateItem]
+

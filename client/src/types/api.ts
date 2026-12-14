@@ -167,6 +167,38 @@ export interface CameraQueryParams {
   search?: string
 }
 
+export interface WebcamRuntimeStatus {
+  camera_id: number
+  camera_code: string
+  name?: string | null
+  status: string
+  is_active: boolean
+  is_capturing: boolean
+  fps_captured: number
+  last_frame_age_seconds?: number | null
+  last_error?: string | null
+}
+
+export interface WebcamPreferencesResponse {
+  consent_granted: boolean
+  auto_start_enabled: boolean
+  updated_at?: string | null
+  edge_online: boolean
+  webcams: WebcamRuntimeStatus[]
+}
+
+export interface WebcamPreferencesUpdatePayload {
+  consent_granted?: boolean
+  auto_start_enabled?: boolean
+}
+
+export interface CameraControlResponse {
+  status: string
+  camera_id: number
+  camera_code?: string | null
+  detail?: string | null
+}
+
 export interface WorkstationZone {
   id: number
   zone_code: string

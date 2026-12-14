@@ -16,8 +16,10 @@ from typing import Any, Callable
 from ai_engine.stream.stream_manager import CameraStreamManager
 from ai_engine.stream.camera_config import CameraConfig, CameraStatus
 from ai_engine.stream.edge_frame_server import EdgeFrameServer
+from ai_engine.stream.webcam_preferences import WebcamPreferencesStore
 from ai_engine.pipeline.detector import PersonDetector
 from ai_engine.pipeline.face_pipeline import FaceProcessingPipeline
+from ai_engine.pipeline.reid_pipeline import PersonReIDPipeline
 from ai_engine.pipeline.pipeline_worker import LivePipelineWorker
 from ai_engine.analytics.occupancy_tracker import MultiZoneManager
 from ai_engine.client.config_client import BackendConfigClient
@@ -75,6 +77,7 @@ class EdgeIngestionService:
         heartbeat_client: CameraHeartbeatClient | None = None,
         frame_server: EdgeFrameServer | None = None,
         disconnect_grace_period_seconds: float = DEFAULT_CAMERA_DISCONNECT_GRACE_PERIOD_SECONDS,
+        webcam_preferences_path: str | Path | None = None,
     ):
         self.config = config or EngineConfig()
         self.enable_face_recognition = enable_face_recognition
@@ -83,6 +86,9 @@ class EdgeIngestionService:
         self.enable_frame_server = enable_frame_server
         self.enable_heartbeat = enable_heartbeat
         self.disconnect_grace_period_seconds = disconnect_grace_period_seconds
+        self.webcam_prefs = WebcamPreferencesStore(path=webcam_preferences_path)
+        self._manually_stopped_cameras: set[int] = set()
+        self._webcam_lock = threading.Lock()
 
         # Subsystems
         self.config_client = config_client or BackendConfigClient()
@@ -96,6 +102,7 @@ class EdgeIngestionService:
         )
         self.detector = detector
         self.face_pipeline = face_pipeline
+        self.reid_pipeline: PersonReIDPipeline | None = None
         self.pipeline_worker = pipeline_worker
 
         # Disconnection grace period management
@@ -109,6 +116,12 @@ class EdgeIngestionService:
                 host=frame_server_host,
                 port=frame_server_port,
                 sync_handler=self.sync_configuration,
+                webcam_status_handler=self.get_webcam_status,
+                webcam_prefs_handler=self.update_webcam_preferences,
+                camera_start_handler=self.start_camera_stream,
+                camera_stop_handler=self.stop_camera_stream,
+                face_pipeline=self.face_pipeline,
+                face_pipeline_getter=lambda: self.face_pipeline,
             )
             if enable_frame_server
             else None
@@ -156,6 +169,14 @@ class EdgeIngestionService:
                 logger.warning("Face processing pipeline unavailable: %s. Continuing in detector-only mode.", e)
                 self.enable_face_recognition = False
 
+        # 2b. Person Re-Identification Pipeline (MobileNetV3-Small appearance matching)
+        if self.reid_pipeline is None:
+            try:
+                self.reid_pipeline = PersonReIDPipeline()
+            except Exception as e:
+                logger.warning("Person ReID pipeline unavailable: %s. Continuing without ReID.", e)
+                self.reid_pipeline = None
+
         # 3. Live Pipeline Worker
         if self.pipeline_worker is None:
             # Wrap PersistentTelemetryDispatcher as event client
@@ -167,10 +188,136 @@ class EdgeIngestionService:
                 event_client=self.dispatcher,  # Persistent dispatcher receives all events
                 zone_manager=self.zone_manager,
                 enable_face_recognition=self.enable_face_recognition,
+                reid_pipeline=self.reid_pipeline,
             )
 
         self._is_initialized = True
         logger.info("Edge Ingestion Service initialized successfully.")
+
+    def should_auto_start_camera(self, config: CameraConfig) -> bool:
+        """
+        Determine whether a camera worker should start automatically.
+        - RTSP, DVR/NVR, ONVIF, file, and IP cameras start automatically whenever active.
+        - Local webcams auto-start only when explicit user consent and auto-start preference are enabled,
+          and the camera was not manually stopped during the current session.
+        """
+        if not config.is_active:
+            return False
+        if config.stream_type != "webcam":
+            return True
+        prefs = self.webcam_prefs.load()
+        with self._webcam_lock:
+            manually_stopped = config.camera_id in self._manually_stopped_cameras
+        return bool(prefs["consent_granted"] and prefs["auto_start_enabled"] and not manually_stopped)
+
+    def get_webcam_status(self) -> dict[str, Any]:
+        """Return persisted webcam consent/auto-start state and registered webcam health."""
+        prefs = self.webcam_prefs.load()
+        webcams = []
+        with self.stream_manager._lock:
+            workers = list(self.stream_manager._workers.values())
+        for w in workers:
+            if w.config.stream_type == "webcam":
+                h = w.health.to_dict()
+                h["name"] = w.config.name
+                h["is_active"] = w.config.is_active
+                h["is_capturing"] = w.is_running and w.health.status in (
+                    CameraStatus.CONNECTING,
+                    CameraStatus.ONLINE,
+                    CameraStatus.DEGRADED,
+                )
+                webcams.append(h)
+        return {
+            "consent_granted": prefs["consent_granted"],
+            "auto_start_enabled": prefs["auto_start_enabled"],
+            "updated_at": prefs["updated_at"],
+            "edge_online": True,
+            "webcams": webcams,
+        }
+
+    def update_webcam_preferences(
+        self,
+        consent_granted: bool | None = None,
+        auto_start_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Persist webcam consent/auto-start preference and reconcile running webcam workers."""
+        prefs = self.webcam_prefs.save(
+            consent_granted=consent_granted,
+            auto_start_enabled=auto_start_enabled,
+        )
+        with self.stream_manager._lock:
+            webcam_workers = [
+                w for w in self.stream_manager._workers.values() if w.config.stream_type == "webcam"
+            ]
+
+        if not prefs["consent_granted"]:
+            for w in webcam_workers:
+                if w.is_running or w.health.status != CameraStatus.STOPPED:
+                    self.stream_manager.stop_camera(
+                        w.config.camera_id,
+                        reason="Webcam consent revoked by user",
+                    )
+        elif prefs["consent_granted"] and prefs["auto_start_enabled"] and self.status == ServiceStatus.RUNNING:
+            with self._webcam_lock:
+                for w in webcam_workers:
+                    self._manually_stopped_cameras.discard(w.config.camera_id)
+            for w in webcam_workers:
+                if w.config.is_active and not w.is_running:
+                    self.stream_manager.start_camera(w.config.camera_id)
+
+        return self.get_webcam_status()
+
+    def start_camera_stream(
+        self,
+        camera_id: int,
+        grant_consent: bool = False,
+    ) -> dict[str, Any]:
+        """Start capture for a single camera, enforcing consent for webcam sources."""
+        with self.stream_manager._lock:
+            worker = self.stream_manager._workers.get(camera_id)
+        if not worker:
+            return {
+                "status": "not_found",
+                "detail": f"Camera ID {camera_id} is not registered in Edge Ingestion Service.",
+            }
+
+        if worker.config.stream_type == "webcam":
+            prefs = self.webcam_prefs.load()
+            if grant_consent and not prefs["consent_granted"]:
+                prefs = self.webcam_prefs.save(consent_granted=True)
+            if not prefs["consent_granted"]:
+                return {
+                    "status": "consent_required",
+                    "detail": "User consent is required before activating local webcam capture.",
+                }
+
+        with self._webcam_lock:
+            self._manually_stopped_cameras.discard(camera_id)
+        self.stream_manager.start_camera(camera_id)
+        return {
+            "status": "started",
+            "camera_id": camera_id,
+            "camera_code": worker.config.camera_code,
+        }
+
+    def stop_camera_stream(self, camera_id: int) -> dict[str, Any]:
+        """Immediately stop capture and release VideoCapture for a single camera."""
+        with self.stream_manager._lock:
+            worker = self.stream_manager._workers.get(camera_id)
+        if not worker:
+            return {
+                "status": "not_found",
+                "detail": f"Camera ID {camera_id} is not registered in Edge Ingestion Service.",
+            }
+
+        with self._webcam_lock:
+            self._manually_stopped_cameras.add(camera_id)
+        self.stream_manager.stop_camera(camera_id, reason="Stopped by operator")
+        return {
+            "status": "stopped",
+            "camera_id": camera_id,
+            "camera_code": worker.config.camera_code,
+        }
 
     def sync_configuration(self, location_id: int | None = None) -> dict[str, int]:
         """
@@ -187,13 +334,21 @@ class EdgeIngestionService:
 
             # 1. Update Cameras in CameraStreamManager
             cameras_added = 0
+            prefs = self.webcam_prefs.load()
             for cam in cameras:
                 # If camera is already registered, update or retain
                 added = self.stream_manager.add_camera(cam)
                 if added:
                     cameras_added += 1
-                    # If service is already running and camera is active, start capture
-                    if self.status == ServiceStatus.RUNNING and cam.is_active:
+                    if cam.stream_type == "webcam" and not self.should_auto_start_camera(cam):
+                        with self.stream_manager._lock:
+                            w = self.stream_manager._workers.get(cam.camera_id)
+                        if w and not prefs["consent_granted"]:
+                            w.health.last_error = "Webcam awaiting user consent for capture."
+                        elif w and not prefs["auto_start_enabled"]:
+                            w.health.last_error = "Webcam auto-start disabled."
+                    # If service is already running and camera should auto-start, start capture
+                    if self.status == ServiceStatus.RUNNING and self.should_auto_start_camera(cam):
                         self.stream_manager.start_camera(cam.camera_id)
 
             # 2. Update Workstation Zones in MultiZoneManager
@@ -202,20 +357,47 @@ class EdgeIngestionService:
                 self.zone_manager.register_zone(zone)
                 zones_registered += 1
 
+            # 3. Synchronize Enrolled Employee Face Templates (in-memory only)
+            templates_synced = 0
+            if self.face_pipeline is not None and self.enable_face_recognition:
+                templates = self.config_client.fetch_face_templates(
+                    location_id=location_id
+                )
+                if templates is not None:
+                    self.face_pipeline.set_enrolled_templates(templates)
+                    templates_synced = self.face_pipeline.enrolled_template_count
+                    if self.pipeline_worker is not None:
+                        self.pipeline_worker.set_employee_names(
+                            self.config_client.last_employee_names
+                        )
+                    if self.reid_pipeline is not None:
+                        self.reid_pipeline.sync_active_employees(set(templates.keys()))
+                else:
+                    templates_synced = self.face_pipeline.enrolled_template_count
+                    logger.warning(
+                        "Face template sync unavailable; preserving %d existing in-memory templates.",
+                        templates_synced,
+                    )
+
             self.last_sync_at = time.time()
             self.last_sync_error = None
             logger.info(
-                "Sync complete: %d cameras registered (%d new), %d zones registered.",
+                "Sync complete: %d cameras registered (%d new), %d zones registered, %d face templates active.",
                 len(cameras),
                 cameras_added,
                 zones_registered,
+                templates_synced,
             )
-            return {"cameras_synced": len(cameras), "zones_synced": len(zones)}
+            return {
+                "cameras_synced": len(cameras),
+                "zones_synced": len(zones),
+                "templates_synced": templates_synced,
+            }
 
         except Exception as e:
             self.last_sync_error = str(e)
             logger.error("Configuration synchronization failed: %s", e)
-            return {"cameras_synced": 0, "zones_synced": 0}
+            return {"cameras_synced": 0, "zones_synced": 0, "templates_synced": 0}
 
     def start(self, sync_config: bool = True, location_id: int | None = None):
         """
@@ -243,8 +425,8 @@ class EdgeIngestionService:
         # 3. Start Pipeline Inference Worker
         self.pipeline_worker.start()
 
-        # 4. Start Camera Stream Capture Workers
-        self.stream_manager.start_all()
+        # 4. Start Camera Stream Capture Workers (auto-start webcams only when consented & enabled)
+        self.stream_manager.start_all(should_start=self.should_auto_start_camera)
 
         # 5. Start Edge Frame Server (if enabled)
         if self.frame_server:
@@ -308,8 +490,15 @@ class EdgeIngestionService:
             except Exception as e:
                 logger.debug("Error stopping heartbeat client: %s", e)
 
-        # 3. Stop camera capture workers
+        # 3. Stop camera capture workers and publish offline heartbeats
         self.stream_manager.stop_all(timeout=timeout / 2)
+        if self.heartbeat_client:
+            try:
+                health_dict = self.stream_manager.get_all_health()
+                if health_dict:
+                    self.heartbeat_client.send_batch_heartbeat(list(health_dict.values()))
+            except Exception as e:
+                logger.debug("Error flushing final offline heartbeats: %s", e)
 
         # 4. Stop inference pipeline
         if self.pipeline_worker:
@@ -432,6 +621,11 @@ class EdgeIngestionService:
                 "total_persons_detected": self.pipeline_worker.total_persons_detected,
                 "total_events_generated": self.pipeline_worker.total_events_generated,
                 "avg_inference_latency_ms": round(self.pipeline_worker.avg_inference_latency_ms, 2),
+                "enrolled_templates": (
+                    self.face_pipeline.enrolled_template_count
+                    if self.face_pipeline is not None
+                    else 0
+                ),
             }
 
         # Dispatcher Metrics

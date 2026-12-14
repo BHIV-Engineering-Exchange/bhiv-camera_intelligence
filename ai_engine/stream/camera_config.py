@@ -27,6 +27,7 @@ class CameraConfig:
     stream_uri: str
     location_id: int
     camera_role: str = "general"  # 'entry_exit', 'workstation', 'perimeter', 'general'
+    stream_type: str = "rtsp"  # 'rtsp', 'webcam', 'file', 'onvif'
     sampling_fps: float = 5.0
     queue_size: int = 15
     reconnect_interval_seconds: float = 3.0

@@ -4,7 +4,10 @@ Facilitates secure communication between FastAPI backend and Edge Frame Access B
 Proxies JPEG snapshots and MJPEG streaming chunks without opening duplicate RTSP connections.
 """
 
+import json
 import logging
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import AsyncIterator, Any
 import httpx
 from fastapi import HTTPException, status
@@ -12,6 +15,8 @@ from fastapi import HTTPException, status
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+WEBCAM_PREFS_FILE = PROJECT_ROOT / "runs" / "webcam_preferences.json"
 
 
 class EdgeBridgeService:
@@ -144,6 +149,196 @@ class EdgeBridgeService:
         except Exception as e:
             logger.debug("Edge health query failed: %s", e)
             return {"status": "unreachable", "error": str(e)}
+
+    def _read_local_webcam_prefs(self) -> dict[str, Any]:
+        if not WEBCAM_PREFS_FILE.exists():
+            return {
+                "consent_granted": False,
+                "auto_start_enabled": False,
+                "updated_at": None,
+                "edge_online": False,
+                "webcams": [],
+            }
+        try:
+            data = json.loads(WEBCAM_PREFS_FILE.read_text(encoding="utf-8"))
+            consent = bool(data.get("consent_granted", False))
+            auto_start = bool(data.get("auto_start_enabled", False)) if consent else False
+            return {
+                "consent_granted": consent,
+                "auto_start_enabled": auto_start,
+                "updated_at": data.get("updated_at"),
+                "edge_online": False,
+                "webcams": [],
+            }
+        except Exception:
+            return {
+                "consent_granted": False,
+                "auto_start_enabled": False,
+                "updated_at": None,
+                "edge_online": False,
+                "webcams": [],
+            }
+
+    def _write_local_webcam_prefs(
+        self,
+        consent_granted: bool | None = None,
+        auto_start_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        current = self._read_local_webcam_prefs()
+        if consent_granted is not None:
+            current["consent_granted"] = bool(consent_granted)
+            if not current["consent_granted"]:
+                current["auto_start_enabled"] = False
+        if auto_start_enabled is not None:
+            current["auto_start_enabled"] = (
+                bool(auto_start_enabled) if current["consent_granted"] else False
+            )
+        current["updated_at"] = datetime.now(timezone.utc).isoformat()
+        WEBCAM_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = WEBCAM_PREFS_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "consent_granted": current["consent_granted"],
+                    "auto_start_enabled": current["auto_start_enabled"],
+                    "updated_at": current["updated_at"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        tmp.replace(WEBCAM_PREFS_FILE)
+        return current
+
+    async def get_webcam_preferences(self) -> dict[str, Any]:
+        """Fetch webcam consent/auto-start state from Edge Frame Server, with local file fallback."""
+        url = f"{self.base_url}/internal/webcam/preferences"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    data.setdefault("edge_online", True)
+                    return data
+        except Exception as e:
+            logger.debug("Edge webcam preferences unreachable: %s", e)
+        return self._read_local_webcam_prefs()
+
+    async def update_webcam_preferences(
+        self,
+        consent_granted: bool | None = None,
+        auto_start_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update webcam consent/auto-start state via Edge Frame Server, or locally if offline."""
+        url = f"{self.base_url}/internal/webcam/preferences"
+        payload: dict[str, Any] = {}
+        if consent_granted is not None:
+            payload["consent_granted"] = consent_granted
+        if auto_start_enabled is not None:
+            payload["auto_start_enabled"] = auto_start_enabled
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    data.setdefault("edge_online", True)
+                    return data
+        except Exception as e:
+            logger.debug("Edge webcam preferences update unreachable: %s", e)
+        return self._write_local_webcam_prefs(
+            consent_granted=consent_granted,
+            auto_start_enabled=auto_start_enabled,
+        )
+
+    async def start_camera(self, camera_id: int, grant_consent: bool = False) -> dict[str, Any]:
+        """Request Edge Ingestion Service to start capture for a specific camera."""
+        url = f"{self.base_url}/internal/cameras/{camera_id}/start"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, json={"grant_consent": grant_consent})
+                if resp.status_code == 200:
+                    return resp.json()
+                detail = resp.json().get("detail", f"Edge start failed ({resp.status_code})")
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Edge Ingestion Service is offline. Start it with .\\run.ps1 edge.",
+            )
+
+    async def stop_camera(self, camera_id: int) -> dict[str, Any]:
+        """Request Edge Ingestion Service to immediately stop capture and release VideoCapture."""
+        url = f"{self.base_url}/internal/cameras/{camera_id}/stop"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url)
+                if resp.status_code == 200:
+                    return resp.json()
+                detail = resp.json().get("detail", f"Edge stop failed ({resp.status_code})")
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Edge Ingestion Service is offline.",
+            )
+
+    async def extract_face_embedding(
+        self,
+        image_bytes: bytes,
+        filename: str = "portrait.jpg",
+        content_type: str = "image/jpeg",
+    ) -> dict[str, Any]:
+        """
+        Forward an uploaded portrait image to the Edge AI Engine (RetinaFace + AuraFace)
+        to detect landmarks, align to 112x112, and extract a genuine 512D L2-normalized embedding.
+        Never writes image bytes or raw vectors to disk.
+        """
+        url = f"{self.base_url}/internal/face/extract-embedding"
+        extract_timeout = max(self.timeout, 15.0)
+        try:
+            async with httpx.AsyncClient(timeout=extract_timeout) as client:
+                resp = await client.post(
+                    url,
+                    content=image_bytes,
+                    headers={
+                        "Content-Type": content_type or "application/octet-stream",
+                        "X-Source-Filename": filename or "portrait.jpg",
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+                try:
+                    detail = resp.json().get("detail", f"Face extraction failed ({resp.status_code})")
+                except Exception:
+                    detail = f"Face extraction failed with status {resp.status_code}"
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            logger.warning("Edge AI Engine unreachable for face extraction at %s: %s", self.base_url, e)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Edge AI Engine is offline or unreachable (127.0.0.1:8001). "
+                    "Start it via .\\run.ps1 edge to extract genuine AuraFace embeddings."
+                ),
+            )
+        except httpx.TimeoutException as e:
+            logger.warning("Timeout during Edge face extraction: %s", e)
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Timed out waiting for Edge AI Engine face embedding extraction.",
+            )
+
+    async def trigger_sync(self) -> dict[str, Any] | None:
+        """Trigger immediate configuration & face-template sync on the Edge service (best-effort)."""
+        url = f"{self.base_url}/internal/sync"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception as e:
+            logger.debug("Best-effort edge sync trigger skipped: %s", e)
+        return None
 
 
 # Global instance

@@ -15,14 +15,20 @@ import sys
 import unittest
 from pathlib import Path
 
-# Add server directory to path
-SERVER_ROOT = Path(__file__).resolve().parents[1] / "server"
-if str(SERVER_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVER_ROOT))
+# Add project root and server directory to path
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SERVER_ROOT = PROJECT_ROOT / "server"
+for _p in (str(PROJECT_ROOT), str(SERVER_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from fastapi import HTTPException, status
 
-from app.database.session import SessionLocal
+from tests.isolated_test_db import (
+    assert_isolated_session,
+    ensure_test_super_admin,
+    get_isolated_test_session,
+)
 from app.models.user import User, user_locations
 from app.models.location import Location
 from app.models.department import Department
@@ -84,23 +90,67 @@ from app.api.v1.endpoints.employees import (
 class TestManagementAPIs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Set up database connection and initial test users."""
-        cls.db = SessionLocal()
+        """Set up isolated test database connection and initial test users."""
+        cls.db = get_isolated_test_session()
 
-        # Clean up any leftover test data from aborted runs
-        cls.db.execute(employee_roles.delete())
-        cls.db.query(Employee).delete(synchronize_session=False)
-        cls.db.query(Department).delete(synchronize_session=False)
-        cls.db.execute(user_locations.delete())
-        cls.db.query(User).filter(User.email.like("%@test.internal")).delete()
-        cls.db.query(Location).filter(Location.name.in_(["HQ Campus", "East Coast Hub"])).delete(synchronize_session=False)
+        # Clean up only leftover records matching this suite's specific test fixtures
+        test_emails = [
+            "admin.loca@test.internal",
+            "admin.locb@test.internal",
+            "operator.loca@test.internal",
+            "viewer.loca@test.internal",
+        ]
+        stale_locs = (
+            cls.db.query(Location.id)
+            .filter(Location.name.in_(["HQ Campus", "East Coast Hub"]))
+            .all()
+        )
+        stale_loc_ids = [r[0] for r in stale_locs]
+        if stale_loc_ids:
+            stale_emp_ids = [
+                r[0]
+                for r in cls.db.query(Employee.id)
+                .filter(Employee.location_id.in_(stale_loc_ids))
+                .all()
+            ]
+            if stale_emp_ids:
+                cls.db.execute(
+                    employee_roles.delete().where(
+                        employee_roles.c.employee_id.in_(stale_emp_ids)
+                    )
+                )
+                cls.db.query(Employee).filter(
+                    Employee.id.in_(stale_emp_ids)
+                ).delete(synchronize_session=False)
+            cls.db.query(Department).filter(
+                Department.location_id.in_(stale_loc_ids)
+            ).delete(synchronize_session=False)
+            cls.db.execute(
+                user_locations.delete().where(
+                    user_locations.c.location_id.in_(stale_loc_ids)
+                )
+            )
+            cls.db.query(Location).filter(
+                Location.id.in_(stale_loc_ids)
+            ).delete(synchronize_session=False)
+
+        stale_user_ids = [
+            r[0]
+            for r in cls.db.query(User.id).filter(User.email.in_(test_emails)).all()
+        ]
+        if stale_user_ids:
+            cls.db.execute(
+                user_locations.delete().where(
+                    user_locations.c.user_id.in_(stale_user_ids)
+                )
+            )
+            cls.db.query(User).filter(User.id.in_(stale_user_ids)).delete(
+                synchronize_session=False
+            )
         cls.db.commit()
 
-        # Load bootstrap super_admin
-        cls.super_admin = (
-            cls.db.query(User).filter(User.email == "admin@cameraintelligence.com").first()
-        )
-        assert cls.super_admin is not None, "Bootstrap super_admin not found in database!"
+        # Ensure bootstrap super_admin exists in isolated test database
+        cls.super_admin = ensure_test_super_admin(cls.db)
 
         hashed_pw = get_password_hash("TestPassword123!")
 
@@ -147,14 +197,35 @@ class TestManagementAPIs(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        """Clean up all created test entities in reverse dependency order."""
+        """Clean up ONLY test-owned entities in reverse dependency order."""
         try:
-            # 1. Clean up employee roles and employees
-            cls.db.execute(employee_roles.delete())
-            cls.db.query(Employee).delete(synchronize_session=False)
+            assert_isolated_session(cls.db)
 
-            # 2. Clean up departments
-            cls.db.query(Department).delete(synchronize_session=False)
+            # 1. Clean up employee roles and employees created by this suite
+            emp_ids = list(cls.created_employee_ids)
+            if cls.created_location_ids:
+                loc_emp_ids = [
+                    r[0]
+                    for r in cls.db.query(Employee.id)
+                    .filter(Employee.location_id.in_(cls.created_location_ids))
+                    .all()
+                ]
+                emp_ids = list(set(emp_ids + loc_emp_ids))
+            if emp_ids:
+                cls.db.execute(
+                    employee_roles.delete().where(
+                        employee_roles.c.employee_id.in_(emp_ids)
+                    )
+                )
+                cls.db.query(Employee).filter(Employee.id.in_(emp_ids)).delete(
+                    synchronize_session=False
+                )
+
+            # 2. Clean up departments created by this suite
+            if cls.created_department_ids:
+                cls.db.query(Department).filter(
+                    Department.id.in_(cls.created_department_ids)
+                ).delete(synchronize_session=False)
 
             # 3. Clean up user_locations and test users
             test_user_ids = [
@@ -170,11 +241,17 @@ class TestManagementAPIs(unittest.TestCase):
                 synchronize_session=False
             )
 
-            # 4. Clean up roles
-            cls.db.query(Role).delete(synchronize_session=False)
+            # 4. Clean up roles created by this suite
+            if cls.created_role_ids:
+                cls.db.query(Role).filter(
+                    Role.id.in_(cls.created_role_ids)
+                ).delete(synchronize_session=False)
 
-            # 5. Clean up locations
-            cls.db.query(Location).delete(synchronize_session=False)
+            # 5. Clean up locations created by this suite
+            if cls.created_location_ids:
+                cls.db.query(Location).filter(
+                    Location.id.in_(cls.created_location_ids)
+                ).delete(synchronize_session=False)
 
             cls.db.commit()
         except Exception as e:

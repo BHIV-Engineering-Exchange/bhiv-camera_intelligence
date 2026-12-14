@@ -33,15 +33,21 @@ import unittest
 from datetime import time
 from pathlib import Path
 
-# Add server directory to path
-SERVER_ROOT = Path(__file__).resolve().parents[1] / "server"
-if str(SERVER_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVER_ROOT))
+# Add project root and server directory to path
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SERVER_ROOT = PROJECT_ROOT / "server"
+for _p in (str(PROJECT_ROOT), str(SERVER_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 
-from app.database.session import SessionLocal
+from tests.isolated_test_db import (
+    assert_isolated_session,
+    ensure_test_super_admin,
+    get_isolated_test_session,
+)
 from app.models.user import User, user_locations
 from app.models.location import Location
 from app.models.camera import Camera
@@ -86,14 +92,11 @@ from app.api.v1.endpoints.schedules import (
 class TestZoneAndScheduleAPIs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Set up database connection, test locations, cameras, employees, and test users."""
-        cls.db = SessionLocal()
+        """Set up isolated test database connection, test locations, cameras, employees, and test users."""
+        cls.db = get_isolated_test_session()
 
-        # Load bootstrap super_admin
-        cls.super_admin = (
-            cls.db.query(User).filter(User.email == "admin@cameraintelligence.com").first()
-        )
-        assert cls.super_admin is not None, "Bootstrap super_admin not found in database!"
+        # Ensure bootstrap super_admin exists in isolated test database
+        cls.super_admin = ensure_test_super_admin(cls.db)
 
         # Create temporary test locations with distinct timezones
         cls.loc_a = Location(
@@ -208,19 +211,32 @@ class TestZoneAndScheduleAPIs(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        """Clean up all created test entities in reverse dependency order."""
+        """Clean up ONLY test-owned entities in reverse dependency order."""
         try:
+            assert_isolated_session(cls.db)
+            test_loc_ids = [cls.loc_a.id, cls.loc_b.id]
+            test_emp_ids = [cls.emp_a.id, cls.emp_b.id]
+            test_cam_ids = [cls.cam_a.id, cls.cam_b.id]
+
             # 1. Clean up workstation zones
-            cls.db.query(WorkstationZone).delete(synchronize_session=False)
+            cls.db.query(WorkstationZone).filter(
+                WorkstationZone.location_id.in_(test_loc_ids)
+            ).delete(synchronize_session=False)
 
             # 2. Clean up location schedules
-            cls.db.query(LocationSchedule).delete(synchronize_session=False)
+            cls.db.query(LocationSchedule).filter(
+                LocationSchedule.location_id.in_(test_loc_ids)
+            ).delete(synchronize_session=False)
 
             # 3. Clean up employees
-            cls.db.query(Employee).delete(synchronize_session=False)
+            cls.db.query(Employee).filter(
+                Employee.id.in_(test_emp_ids)
+            ).delete(synchronize_session=False)
 
             # 4. Clean up cameras
-            cls.db.query(Camera).delete(synchronize_session=False)
+            cls.db.query(Camera).filter(
+                Camera.id.in_(test_cam_ids)
+            ).delete(synchronize_session=False)
 
             # 5. Clean up user_locations and test users
             test_user_ids = [
@@ -238,7 +254,7 @@ class TestZoneAndScheduleAPIs(unittest.TestCase):
 
             # 6. Clean up locations
             cls.db.query(Location).filter(
-                Location.id.in_([cls.loc_a.id, cls.loc_b.id])
+                Location.id.in_(test_loc_ids)
             ).delete(synchronize_session=False)
 
             cls.db.commit()

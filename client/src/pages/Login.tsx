@@ -24,10 +24,16 @@ export const Login: React.FC = () => {
       await login({ email: email.trim(), password })
       navigate(from, { replace: true })
     } catch (err: any) {
-      const msg =
-        err.response?.data?.detail ||
-        'Authentication failed. Please verify your system credentials.'
-      setError(typeof msg === 'string' ? msg : JSON.stringify(msg))
+      if (!err.response) {
+        setError(
+          'Backend server is unreachable at http://127.0.0.1:8000. Start it with .\\run.ps1 backend and try again.'
+        )
+      } else {
+        const msg =
+          err.response?.data?.detail ||
+          'Authentication failed. Please verify your system credentials.'
+        setError(typeof msg === 'string' ? msg : JSON.stringify(msg))
+      }
     } finally {
       setSubmitting(false)
     }

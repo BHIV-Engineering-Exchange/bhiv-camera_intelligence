@@ -14,6 +14,8 @@ import {
   X,
   Download,
   AlertCircle,
+  Square,
+  Play,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useAuth } from '@/context/useAuth'
@@ -30,6 +32,10 @@ interface CameraTileProps {
   onRemove?: () => void
   onSelect?: () => void
   isSelected?: boolean
+  onStartCamera?: (cameraId: number) => void
+  onStopCamera?: (cameraId: number) => void
+  isControlling?: boolean
+  streamEnabled?: boolean
 }
 
 export const CameraTile: React.FC<CameraTileProps> = ({
@@ -38,6 +44,10 @@ export const CameraTile: React.FC<CameraTileProps> = ({
   onRemove,
   onSelect,
   isSelected = false,
+  onStartCamera,
+  onStopCamera,
+  isControlling = false,
+  streamEnabled = true,
 }) => {
   const { token } = useAuth()
   const tileRef = useRef<HTMLDivElement>(null)
@@ -78,22 +88,24 @@ export const CameraTile: React.FC<CameraTileProps> = ({
     errorCode: streamErrorCode,
     fps,
     totalFrames,
+    lastFrameTimestamp,
     reconnect,
     takeSnapshot,
   } = useMjpegStream({
     cameraId: camera.id,
     token,
-    enabled: camera.is_active,
+    enabled: camera.is_active && streamEnabled,
     fps: 15,
     quality: 75,
   })
 
-  // Reactive clock state for pure heartbeat formatting
+  // Reactive clock state: updates every 1s when streaming so frame timestamps stay live
   const [now, setNow] = useState<number>(() => Date.now())
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 10000)
+    const intervalMs = isStreaming ? 1000 : 10000
+    const timer = setInterval(() => setNow(Date.now()), intervalMs)
     return () => clearInterval(timer)
-  }, [])
+  }, [isStreaming])
 
   // Fetch Workstation Zones for this specific camera
   const { data: zonesData } = useQuery({
@@ -102,12 +114,12 @@ export const CameraTile: React.FC<CameraTileProps> = ({
     staleTime: 60000,
   })
 
-  // Fetch recent detection events for this specific camera (bounded polling every 5s)
+  // Fetch recent detection events for this specific camera (bounded polling every 2.5s)
   const { data: eventsData } = useQuery({
     queryKey: ['events', 'camera', camera.id],
-    queryFn: () => eventService.getEvents({ camera_id: camera.id, size: 10 }),
-    refetchInterval: 5000,
-    staleTime: 4000,
+    queryFn: () => eventService.getEvents({ camera_id: camera.id, size: 25 }),
+    refetchInterval: 2500,
+    staleTime: 2000,
   })
 
   const cameraZones = zonesData?.items || []
@@ -125,24 +137,44 @@ export const CameraTile: React.FC<CameraTileProps> = ({
     }
   })
 
+  const heartbeatAgeMs = camera.last_heartbeat_at
+    ? now - new Date(camera.last_heartbeat_at).getTime()
+    : null
+  const isHeartbeatStale = heartbeatAgeMs === null || heartbeatAgeMs > 45000
+
+  // Reflect actual capture health: live frames override stale DB status, and errors/stale DB do not claim online
+  const effectiveStatus: Camera['connection_status'] = isStreaming && currentFrameUrl
+    ? 'online'
+    : !camera.is_active || !streamEnabled || streamError || isHeartbeatStale
+    ? 'offline'
+    : camera.connection_status
+
   // Format connection status
   const statusColor =
-    camera.connection_status === 'online'
+    effectiveStatus === 'online'
       ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
-      : camera.connection_status === 'degraded'
+      : effectiveStatus === 'degraded'
       ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
-      : camera.connection_status === 'offline'
+      : effectiveStatus === 'offline'
       ? 'text-rose-400 bg-rose-500/10 border-rose-500/30'
       : 'text-slate-400 bg-slate-500/10 border-slate-500/30'
 
-  // Format last heartbeat using reactive clock
-  const formatHeartbeat = (ts?: string | null) => {
-    if (!ts) return 'Never'
-    const diff = Math.floor((now - new Date(ts).getTime()) / 1000)
-    if (diff < 0) return 'Just now'
+  // Format live frame timestamp or last heartbeat using reactive clock
+  const formatAge = (ms: number) => {
+    const diff = Math.max(0, Math.floor(ms / 1000))
     if (diff < 60) return `${diff}s ago`
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
     return `${Math.floor(diff / 3600)}h ago`
+  }
+
+  const formatHeartbeat = (ts?: string | null) => {
+    if (isStreaming && lastFrameTimestamp) {
+      return `Live frame: ${formatAge(now - lastFrameTimestamp)}`
+    }
+    if (!ts) return 'No heartbeat'
+    const diffMs = now - new Date(ts).getTime()
+    if (diffMs < 0) return 'Heartbeat: Just now'
+    return `Heartbeat: ${formatAge(diffMs)}${isHeartbeatStale ? ' (stale)' : ''}`
   }
 
   // Handle manual snapshot download
@@ -175,26 +207,29 @@ export const CameraTile: React.FC<CameraTileProps> = ({
       )}
     >
       {/* Tile Header Bar */}
-      <div className="flex h-10 items-center justify-between border-b border-[#1e2633] bg-[#0e1420] px-3 z-30">
-        <div className="flex items-center gap-2 overflow-hidden">
+      <div className="flex h-10 items-center justify-between gap-2 border-b border-[#1e2633] bg-[#0e1420] px-3 z-30 shrink-0">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <span
             className={cn(
               'h-2 w-2 rounded-full shrink-0',
-              camera.connection_status === 'online'
+              effectiveStatus === 'online'
                 ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
-                : camera.connection_status === 'degraded'
+                : effectiveStatus === 'degraded'
                 ? 'bg-amber-400'
                 : 'bg-rose-500'
             )}
           />
-          <span className="font-mono text-xs font-bold text-slate-100 truncate">
+          <span className="font-mono text-xs font-bold text-slate-100 shrink-0 whitespace-nowrap">
             {camera.camera_code}
           </span>
-          <span className="text-[11px] text-slate-400 truncate max-w-[120px]" title={camera.name}>
+          <span className="text-[11px] text-slate-400 truncate min-w-0" title={camera.name}>
             {camera.name}
           </span>
           {locationName && (
-            <span className="hidden sm:inline-block rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+            <span
+              className="hidden lg:inline-block shrink-0 whitespace-nowrap rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300 max-w-[110px] truncate"
+              title={locationName}
+            >
               {locationName}
             </span>
           )}
@@ -202,6 +237,36 @@ export const CameraTile: React.FC<CameraTileProps> = ({
 
         {/* Header Right Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Immediate Start / Stop Control */}
+          {camera.is_active && isStreaming && onStopCamera && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                onStopCamera(camera.id)
+              }}
+              disabled={isControlling}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors disabled:opacity-50"
+              title="Stop camera capture immediately"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              Stop
+            </button>
+          )}
+          {camera.is_active && !isStreaming && streamEnabled && onStartCamera && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                onStartCamera(camera.id)
+              }}
+              disabled={isControlling}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-50"
+              title="Start camera capture"
+            >
+              <Play className="h-2.5 w-2.5 fill-current" />
+              Start
+            </button>
+          )}
+
           {/* Connection Status Pill */}
           <span
             className={cn(
@@ -209,12 +274,14 @@ export const CameraTile: React.FC<CameraTileProps> = ({
               statusColor
             )}
           >
-            {camera.connection_status === 'online' ? (
+            {effectiveStatus === 'online' ? (
               <Wifi className="h-3 w-3" />
             ) : (
               <WifiOff className="h-3 w-3" />
             )}
-            {camera.connection_status}
+            {effectiveStatus === 'offline' && isHeartbeatStale && !streamError && streamEnabled
+              ? 'STALE'
+              : effectiveStatus}
           </span>
 
           {/* Remove Tile Button */}
@@ -270,19 +337,27 @@ export const CameraTile: React.FC<CameraTileProps> = ({
           </div>
         )}
 
-        {/* Offline / Deactivated / Error State */}
-        {(!camera.is_active || streamError) && (
+        {/* Offline / Deactivated / Consent / Waiting / Error State */}
+        {(!camera.is_active || !streamEnabled || streamError || (!isStreamLoading && !currentFrameUrl)) && (
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/95 text-slate-300 p-4 text-center z-20">
             <div className="p-3 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/20 mb-2">
               <AlertTriangle className="h-6 w-6" />
             </div>
             <p className="text-xs font-bold text-slate-100">
-              {!camera.is_active ? 'Camera Deactivated' : 'Stream Offline'}
+              {!camera.is_active
+                ? 'Camera Deactivated'
+                : !streamEnabled
+                ? 'Webcam Consent Required'
+                : streamError
+                ? 'Stream Offline'
+                : 'Awaiting Live Frames'}
             </p>
-            <p className="text-[11px] text-slate-400 mt-1 max-w-[260px] line-clamp-2">
+            <p className="text-[11px] text-slate-400 mt-1 max-w-[280px] line-clamp-2">
               {!camera.is_active
                 ? 'This camera has been deactivated. Activate camera in management settings to enable streaming.'
-                : streamError}
+                : !streamEnabled
+                ? 'Grant explicit webcam consent above before activating local webcam capture.'
+                : streamError || 'No fresh frame received yet from Edge Ingestion Service.'}
             </p>
 
             {/* Error Code Specific Hint */}
@@ -293,8 +368,22 @@ export const CameraTile: React.FC<CameraTileProps> = ({
               </p>
             )}
 
-            {camera.is_active && (
+            {camera.is_active && streamEnabled && (
               <div className="flex items-center gap-2 mt-3">
+                {onStartCamera && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onStartCamera(camera.id)
+                      setTimeout(() => reconnect(), 500)
+                    }}
+                    disabled={isControlling}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-50"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                    Start Capture
+                  </button>
+                )}
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
@@ -303,7 +392,7 @@ export const CameraTile: React.FC<CameraTileProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-cyan-600 hover:bg-cyan-500 text-white transition-colors"
                 >
                   <RefreshCw className="h-3 w-3" />
-                  Retry Connection
+                  Retry
                 </button>
                 <button
                   onClick={(e) => {
@@ -321,12 +410,12 @@ export const CameraTile: React.FC<CameraTileProps> = ({
         )}
 
         {/* Live HUD Floating Indicators */}
-        {isStreaming && (
+        {isStreaming && currentFrameUrl && (
           <div className="absolute top-2 left-2 flex items-center gap-1.5 pointer-events-none z-30">
-            {/* Live Rec Pill */}
-            <span className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold tracking-wider bg-rose-600/90 text-white shadow-sm backdrop-blur-sm">
-              <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
-              LIVE
+            {/* Persistent Live / Recording Pill */}
+            <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[10px] font-bold tracking-wider bg-rose-600/95 text-white shadow-sm backdrop-blur-sm border border-rose-400/40">
+              <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
+              LIVE • RECORDING
             </span>
 
             {/* Measured FPS */}
@@ -336,8 +425,9 @@ export const CameraTile: React.FC<CameraTileProps> = ({
           </div>
         )}
 
-        {/* Bottom Floating Control Bar (Appears on Hover) */}
-        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-30 pointer-events-auto">
+        {/* Bottom Floating Control Bar (Appears on Hover when video frame is active) */}
+        {currentFrameUrl && (
+        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-30 pointer-events-auto">
           {/* Left overlays toggles */}
           <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg p-1 backdrop-blur-md">
             {/* Toggle Polygons */}
@@ -420,6 +510,7 @@ export const CameraTile: React.FC<CameraTileProps> = ({
             </button>
           </div>
         </div>
+        )}
       </div>
 
       {/* Tile Footer Telemetry Bar */}

@@ -10,7 +10,8 @@ import threading
 import time
 from typing import Any
 import cv2
-from fastapi import FastAPI, HTTPException, Query, Response, Request, status
+import numpy as np
+from fastapi import FastAPI, HTTPException, Query, Response, Request, Body, status
 from fastapi.responses import StreamingResponse
 import uvicorn
 
@@ -24,6 +25,12 @@ def create_edge_frame_app(
     stream_manager: CameraStreamManager,
     max_viewers_per_camera: int = 10,
     sync_handler: Any = None,
+    webcam_status_handler: Any = None,
+    webcam_prefs_handler: Any = None,
+    camera_start_handler: Any = None,
+    camera_stop_handler: Any = None,
+    face_pipeline: Any = None,
+    face_pipeline_getter: Any = None,
 ) -> FastAPI:
     """Factory to create the internal loopback frame bridge ASGI application."""
     app = FastAPI(
@@ -71,9 +78,10 @@ def create_edge_frame_app(
             )
 
         if worker.health.status not in (CameraStatus.ONLINE, CameraStatus.DEGRADED):
+            reason = f" ({worker.health.last_error})" if worker.health.last_error else ""
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Camera '{worker.config.camera_code}' is currently {worker.health.status.value.upper()}.",
+                detail=f"Camera '{worker.config.camera_code}' is currently {worker.health.status.value.upper()}{reason}.",
             )
 
         frame_item = stream_manager.get_latest_frame(camera_id, max_age_seconds=max_age)
@@ -130,9 +138,10 @@ def create_edge_frame_app(
             )
 
         if worker.health.status not in (CameraStatus.ONLINE, CameraStatus.DEGRADED):
+            reason = f" ({worker.health.last_error})" if worker.health.last_error else ""
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Camera '{worker.config.camera_code}' is currently {worker.health.status.value.upper()}.",
+                detail=f"Camera '{worker.config.camera_code}' is currently {worker.health.status.value.upper()}{reason}.",
             )
 
         # Enforce viewer limit
@@ -216,6 +225,134 @@ def create_edge_frame_app(
             return {"status": "sync_triggered", "result": res}
         return {"status": "no_sync_handler"}
 
+    @app.get("/internal/webcam/preferences")
+    def get_webcam_preferences():
+        """Return persisted webcam consent/auto-start preference and active webcam states."""
+        if webcam_status_handler:
+            return webcam_status_handler()
+        return {"consent_granted": False, "auto_start_enabled": False, "webcams": []}
+
+    @app.post("/internal/webcam/preferences")
+    def update_webcam_preferences(payload: dict[str, Any] = Body(default={})):
+        """Update webcam consent and auto-start preferences."""
+        if not webcam_prefs_handler:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Webcam preference handler is not configured.",
+            )
+        return webcam_prefs_handler(
+            consent_granted=payload.get("consent_granted"),
+            auto_start_enabled=payload.get("auto_start_enabled"),
+        )
+
+    @app.post("/internal/cameras/{camera_id}/start")
+    def start_camera(camera_id: int, payload: dict[str, Any] = Body(default={})):
+        """Start capture for a registered camera worker."""
+        if camera_start_handler:
+            res = camera_start_handler(
+                camera_id,
+                grant_consent=bool(payload.get("grant_consent", False)),
+            )
+            if res.get("status") == "not_found":
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("detail"))
+            if res.get("status") == "consent_required":
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=res.get("detail"))
+            return res
+        if not stream_manager.start_camera(camera_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Camera ID {camera_id} is not registered in Edge Ingestion Service.",
+            )
+        return {"status": "started", "camera_id": camera_id}
+
+    @app.post("/internal/cameras/{camera_id}/stop")
+    def stop_camera(camera_id: int):
+        """Immediately stop capture and release VideoCapture for a camera worker."""
+        if camera_stop_handler:
+            res = camera_stop_handler(camera_id)
+            if res.get("status") == "not_found":
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("detail"))
+            return res
+        if not stream_manager.stop_camera(camera_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Camera ID {camera_id} is not registered in Edge Ingestion Service.",
+            )
+        return {"status": "stopped", "camera_id": camera_id}
+
+    @app.post("/internal/face/extract-embedding")
+    async def extract_face_embedding(request: Request):
+        """
+        Extract a genuine 512D AuraFace L2-normalized embedding from uploaded image bytes
+        using RetinaFace ResNet34 detection + 5-point affine alignment + AuraFace ONNX.
+        Never logs raw biometric vectors or persists uploaded images to disk.
+        """
+        active_face_pipeline = face_pipeline_getter() if face_pipeline_getter else face_pipeline
+        if (
+            active_face_pipeline is None
+            or getattr(active_face_pipeline, "retinaface_model", None) is None
+            or getattr(active_face_pipeline, "auraface_session", None) is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Face processing models (RetinaFace + AuraFace) are not initialized on Edge service.",
+            )
+
+        raw_bytes = await request.body()
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Empty image payload provided.",
+            )
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Image exceeds maximum allowed size (10MB).",
+            )
+
+        np_buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+        img_bgr = cv2.imdecode(np_buf, cv2.IMREAD_COLOR)
+        if img_bgr is None or img_bgr.size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported or corrupted image format. Upload JPEG, PNG, or WebP.",
+            )
+
+        img_h, img_w = img_bgr.shape[:2]
+        face_box, landmarks, face_conf = active_face_pipeline.detect_face_and_landmarks(img_bgr)
+        if face_box is None or landmarks is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="No clear human face detected in the uploaded portrait photo. Please upload a clear frontal face image.",
+            )
+
+        aligned_face = active_face_pipeline.align_face_112x112(img_bgr, landmarks)
+        if aligned_face is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Failed to align detected face landmarks to 112x112 canonical reference.",
+            )
+
+        embedding = active_face_pipeline.extract_embedding_512d(aligned_face)
+        if embedding is None or embedding.shape[0] != 512:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Failed to extract a valid 512-dimensional AuraFace embedding.",
+            )
+
+        return {
+            "embedding": [float(v) for v in embedding.tolist()],
+            "embedding_dim": int(embedding.shape[0]),
+            "model_name": "auraface_v1_glintr100",
+            "model_version": "v1",
+            "face_confidence": round(float(face_conf), 4),
+            "quality_score": round(float(min(1.0, max(0.0, face_conf))), 4),
+            "face_bbox": [round(float(v), 2) for v in face_box],
+            "landmarks": [[round(float(pt[0]), 2), round(float(pt[1]), 2)] for pt in landmarks],
+            "image_width": int(img_w),
+            "image_height": int(img_h),
+        }
+
     return app
 
 
@@ -232,6 +369,12 @@ class EdgeFrameServer:
         port: int = 8001,
         max_viewers_per_camera: int = 10,
         sync_handler: Any = None,
+        webcam_status_handler: Any = None,
+        webcam_prefs_handler: Any = None,
+        camera_start_handler: Any = None,
+        camera_stop_handler: Any = None,
+        face_pipeline: Any = None,
+        face_pipeline_getter: Any = None,
     ):
         self.host = host
         self.port = port
@@ -240,6 +383,12 @@ class EdgeFrameServer:
             stream_manager=stream_manager,
             max_viewers_per_camera=max_viewers_per_camera,
             sync_handler=sync_handler,
+            webcam_status_handler=webcam_status_handler,
+            webcam_prefs_handler=webcam_prefs_handler,
+            camera_start_handler=camera_start_handler,
+            camera_stop_handler=camera_stop_handler,
+            face_pipeline=face_pipeline,
+            face_pipeline_getter=face_pipeline_getter,
         )
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None

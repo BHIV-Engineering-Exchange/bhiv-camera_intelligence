@@ -20,18 +20,29 @@ Clean database teardown.
 
 import sys
 import math
+import uuid
 import unittest
 from pathlib import Path
 
-# Add server directory to path
-SERVER_ROOT = Path(__file__).resolve().parents[1] / "server"
-if str(SERVER_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVER_ROOT))
+# Add project root and server directory to path
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SERVER_ROOT = PROJECT_ROOT / "server"
+for _p in (str(PROJECT_ROOT), str(SERVER_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 
-from app.database.session import SessionLocal
+from app.database.session import SessionLocal as DevSessionLocal
+from tests.isolated_test_db import (
+    DEV_DB_NAME,
+    TEST_DB_NAME,
+    assert_isolated_session,
+    cleanup_test_face_enrollment_records,
+    ensure_test_super_admin,
+    get_isolated_test_session,
+)
 from app.models.user import User, user_locations
 from app.models.location import Location
 from app.models.employee import Employee
@@ -63,14 +74,11 @@ def make_unit_vector(dim: int = 512, seed: int = 1) -> list[float]:
 class TestFaceEnrollmentAPIs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Set up database connection, test locations, employees, and test users."""
-        cls.db = SessionLocal()
+        """Set up isolated test database connection, test locations, employees, and test users."""
+        cls.db = get_isolated_test_session()
 
-        # Load bootstrap super_admin
-        cls.super_admin = (
-            cls.db.query(User).filter(User.email == "admin@cameraintelligence.com").first()
-        )
-        assert cls.super_admin is not None, "Bootstrap super_admin not found in database!"
+        # Ensure bootstrap super_admin exists in isolated test database
+        cls.super_admin = ensure_test_super_admin(cls.db)
 
         # Create temporary test locations
         cls.loc_a = Location(
@@ -163,34 +171,23 @@ class TestFaceEnrollmentAPIs(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        """Clean up all created test entities in reverse dependency order."""
+        """Clean up ONLY test-owned entities in reverse dependency order."""
         try:
-            # 1. Clean up face embeddings
-            cls.db.query(EmployeeFaceEmbedding).delete(synchronize_session=False)
-
-            # 2. Clean up employees
-            cls.db.query(Employee).delete(synchronize_session=False)
-
-            # 3. Clean up user_locations and test users
+            test_emp_ids = [cls.emp_a.id, cls.emp_b.id]
             test_user_ids = [
                 cls.loc_admin_a.id,
                 cls.loc_admin_b.id,
                 cls.operator_a.id,
                 cls.viewer_a.id,
             ]
-            cls.db.execute(
-                user_locations.delete().where(user_locations.c.user_id.in_(test_user_ids))
-            )
-            cls.db.query(User).filter(User.id.in_(test_user_ids)).delete(
-                synchronize_session=False
-            )
+            test_loc_ids = [cls.loc_a.id, cls.loc_b.id]
 
-            # 4. Clean up locations
-            cls.db.query(Location).filter(
-                Location.id.in_([cls.loc_a.id, cls.loc_b.id])
-            ).delete(synchronize_session=False)
-
-            cls.db.commit()
+            cleanup_test_face_enrollment_records(
+                cls.db,
+                employee_ids=test_emp_ids,
+                user_ids=test_user_ids,
+                location_ids=test_loc_ids,
+            )
         except Exception as e:
             cls.db.rollback()
             print(f"Teardown error: {e}")
@@ -505,6 +502,157 @@ class TestFaceEnrollmentAPIs(unittest.TestCase):
         )
         # Should include v1 template, v2 template, and historical samples
         self.assertGreaterEqual(len(all_emp_a_templates), 4)
+
+
+class TestFaceEnrollmentIsolationAndSafeCleanup(unittest.TestCase):
+    """Protective tests ensuring test isolation and scoped cleanup never touch unrelated records."""
+
+    def test_01_isolated_session_blocks_development_database(self):
+        """Tests run against isolated test DB and explicitly reject development DB sessions."""
+        self.assertNotEqual(TEST_DB_NAME, DEV_DB_NAME)
+
+        iso_db = get_isolated_test_session()
+        try:
+            self.assertEqual(iso_db.get_bind().url.database, TEST_DB_NAME)
+            assert_isolated_session(iso_db)
+        finally:
+            iso_db.close()
+
+        # Verify safety guard blocks any session bound to the development database
+        dev_db = DevSessionLocal()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                assert_isolated_session(dev_db)
+            self.assertIn("Safety guard triggered", str(ctx.exception))
+        finally:
+            dev_db.close()
+
+    def test_02_protective_cleanup_preserves_unrelated_records(self):
+        """Scoped cleanup deletes test-owned records while leaving unrelated records untouched."""
+        db = get_isolated_test_session()
+        suffix = uuid.uuid4().hex[:8]
+        sentinel_loc_id = None
+        sentinel_emp_id = None
+        owned_loc_id = None
+        owned_emp_id = None
+
+        try:
+            # 1. Seed unrelated sentinel location, employee, and face template
+            sentinel_loc = Location(
+                name=f"Sentinel Protected Facility {suffix}",
+                timezone="UTC",
+                is_active=True,
+            )
+            owned_loc = Location(
+                name=f"Owned Disposable Facility {suffix}",
+                timezone="UTC",
+                is_active=True,
+            )
+            db.add_all([sentinel_loc, owned_loc])
+            db.commit()
+            db.refresh(sentinel_loc)
+            db.refresh(owned_loc)
+            sentinel_loc_id = sentinel_loc.id
+            owned_loc_id = owned_loc.id
+
+            sentinel_emp = Employee(
+                employee_code=f"SENTINEL-{suffix}",
+                full_name="Protected Sentinel Employee",
+                location_id=sentinel_loc_id,
+                enrollment_status="enrolled",
+                is_active=True,
+            )
+            owned_emp = Employee(
+                employee_code=f"OWNED-{suffix}",
+                full_name="Owned Test Employee",
+                location_id=owned_loc_id,
+                enrollment_status="enrolled",
+                is_active=True,
+            )
+            db.add_all([sentinel_emp, owned_emp])
+            db.commit()
+            db.refresh(sentinel_emp)
+            db.refresh(owned_emp)
+            sentinel_emp_id = sentinel_emp.id
+            owned_emp_id = owned_emp.id
+
+            sentinel_emb = EmployeeFaceEmbedding(
+                employee_id=sentinel_emp_id,
+                embedding=make_unit_vector(dim=512, seed=901),
+                is_template=True,
+                is_active=True,
+                model_name="auraface_v1_glintr100",
+                model_version="v1",
+            )
+            owned_emb = EmployeeFaceEmbedding(
+                employee_id=owned_emp_id,
+                embedding=make_unit_vector(dim=512, seed=902),
+                is_template=True,
+                is_active=True,
+                model_name="auraface_v1_glintr100",
+                model_version="v1",
+            )
+            db.add_all([sentinel_emb, owned_emb])
+            db.commit()
+            db.refresh(sentinel_emb)
+            db.refresh(owned_emb)
+            sentinel_emb_id = sentinel_emb.id
+            owned_emb_id = owned_emb.id
+
+            # 2. Run scoped cleanup ONLY on owned test IDs
+            cleanup_test_face_enrollment_records(
+                db,
+                employee_ids=[owned_emp_id],
+                user_ids=[],
+                location_ids=[owned_loc_id],
+            )
+            cleaned_emp_id = owned_emp_id
+            cleaned_loc_id = owned_loc_id
+            owned_emp_id = None
+            owned_loc_id = None
+
+            # 3. Verify owned records were deleted
+            self.assertIsNone(
+                db.query(Employee).filter(Employee.id == cleaned_emp_id).first()
+            )
+            self.assertIsNone(
+                db.query(EmployeeFaceEmbedding)
+                .filter(EmployeeFaceEmbedding.id == owned_emb_id)
+                .first()
+            )
+            self.assertIsNone(
+                db.query(Location).filter(Location.id == cleaned_loc_id).first()
+            )
+
+            # 4. Verify unrelated sentinel employee & face embedding remain intact
+            kept_emp = (
+                db.query(Employee).filter(Employee.id == sentinel_emp_id).first()
+            )
+            kept_emb = (
+                db.query(EmployeeFaceEmbedding)
+                .filter(EmployeeFaceEmbedding.id == sentinel_emb_id)
+                .first()
+            )
+            self.assertIsNotNone(kept_emp)
+            self.assertEqual(kept_emp.employee_code, f"SENTINEL-{suffix}")
+            self.assertIsNotNone(kept_emb)
+            self.assertTrue(kept_emb.is_active)
+        finally:
+            if sentinel_emp_id is not None or sentinel_loc_id is not None:
+                cleanup_test_face_enrollment_records(
+                    db,
+                    employee_ids=[sentinel_emp_id] if sentinel_emp_id else [],
+                    user_ids=[],
+                    location_ids=[sentinel_loc_id] if sentinel_loc_id else [],
+                )
+            if owned_emp_id is not None or owned_loc_id is not None:
+                cleanup_test_face_enrollment_records(
+                    db,
+                    employee_ids=[owned_emp_id] if owned_emp_id else [],
+                    user_ids=[],
+                    location_ids=[owned_loc_id] if owned_loc_id else [],
+                )
+            db.close()
 
 
 if __name__ == "__main__":

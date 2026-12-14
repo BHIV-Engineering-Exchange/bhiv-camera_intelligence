@@ -15,7 +15,11 @@ class TrackHistory:
     last_seen: float = field(default_factory=time.time)
     frame_count: int = 1
     recognized_employee_id: int | None = None
+    recognized_employee_name: str | None = None
     recognition_confidence: float | None = None
+    recognition_source: str | None = None  # 'face' or 'reid_probabilistic'
+    last_verified_at: float | None = None
+    face_mismatch_streak: int = 0
 
     @property
     def duration_seconds(self) -> float:
@@ -24,6 +28,30 @@ class TrackHistory:
     def update(self, timestamp: float | None = None):
         self.last_seen = timestamp or time.time()
         self.frame_count += 1
+
+    def set_identity(
+        self,
+        employee_id: int,
+        confidence: float,
+        source: str,
+        employee_name: str | None = None,
+        timestamp: float | None = None,
+    ) -> None:
+        self.recognized_employee_id = employee_id
+        self.recognition_confidence = confidence
+        self.recognition_source = source
+        if employee_name:
+            self.recognized_employee_name = employee_name
+        self.last_verified_at = timestamp or time.time()
+        self.face_mismatch_streak = 0
+
+    def clear_identity(self) -> None:
+        self.recognized_employee_id = None
+        self.recognized_employee_name = None
+        self.recognition_confidence = None
+        self.recognition_source = None
+        self.last_verified_at = None
+        self.face_mismatch_streak = 0
 
 
 class StreamTrackerManager:

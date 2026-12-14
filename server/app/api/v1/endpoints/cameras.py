@@ -14,6 +14,10 @@ from app.schemas.camera import (
     WorkstationZoneSummary,
     CameraHeartbeat,
     CameraHeartbeatBatch,
+    WebcamPreferencesUpdate,
+    WebcamPreferencesResponse,
+    CameraStartRequest,
+    CameraControlResponse,
 )
 from app.schemas.common import PaginatedResponse
 from app.api.deps import (
@@ -86,6 +90,36 @@ def create_camera(
         db=db, data=data, current_user=current_user
     )
     return camera_service.format_camera_detail(db=db, camera=camera)
+
+
+@router.get(
+    "/webcam-preferences",
+    response_model=WebcamPreferencesResponse,
+    summary="Get webcam consent and auto-start preferences",
+    description="Retrieve persisted webcam consent/auto-start state and runtime webcam capture status.",
+)
+async def get_webcam_preferences(
+    current_user: Annotated[User, Depends(require_viewer)],
+) -> WebcamPreferencesResponse:
+    data = await edge_bridge_service.get_webcam_preferences()
+    return WebcamPreferencesResponse.model_validate(data)
+
+
+@router.post(
+    "/webcam-preferences",
+    response_model=WebcamPreferencesResponse,
+    summary="Update webcam consent and auto-start preferences",
+    description="Grant/revoke explicit webcam capture consent and configure auto-start on Edge startup.",
+)
+async def update_webcam_preferences(
+    payload: WebcamPreferencesUpdate,
+    current_user: Annotated[User, Depends(require_operator)],
+) -> WebcamPreferencesResponse:
+    data = await edge_bridge_service.update_webcam_preferences(
+        consent_granted=payload.consent_granted,
+        auto_start_enabled=payload.auto_start_enabled,
+    )
+    return WebcamPreferencesResponse.model_validate(data)
 
 
 @router.get(
@@ -354,5 +388,73 @@ async def get_camera_stream(
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers=headers,
     )
+
+
+@router.post(
+    "/{camera_id}/start",
+    response_model=CameraControlResponse,
+    summary="Start live capture for camera",
+    description="Start Edge capture worker for the specified camera (requires explicit consent for webcams).",
+)
+async def start_camera_capture(
+    camera_id: int,
+    current_user: Annotated[User, Depends(require_operator)],
+    db: Annotated[Session, Depends(get_db)],
+    payload: CameraStartRequest | None = None,
+) -> CameraControlResponse:
+    camera = camera_service.get_camera_by_id(db=db, camera_id=camera_id)
+    if not camera:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Camera with ID {camera_id} not found.",
+        )
+    if not has_location_access(db=db, user=current_user, location_id=camera.location_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: You are not authorized for camera location ID {camera.location_id}.",
+        )
+    if not camera.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Camera '{camera.camera_code}' is deactivated.",
+        )
+
+    res = await edge_bridge_service.start_camera(
+        camera_id=camera_id,
+        grant_consent=bool(payload.grant_consent) if payload else False,
+    )
+    return CameraControlResponse.model_validate(res)
+
+
+@router.post(
+    "/{camera_id}/stop",
+    response_model=CameraControlResponse,
+    summary="Stop live capture for camera",
+    description="Immediately stop Edge capture worker and release hardware capture resources.",
+)
+async def stop_camera_capture(
+    camera_id: int,
+    current_user: Annotated[User, Depends(require_operator)],
+    db: Annotated[Session, Depends(get_db)],
+) -> CameraControlResponse:
+    camera = camera_service.get_camera_by_id(db=db, camera_id=camera_id)
+    if not camera:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Camera with ID {camera_id} not found.",
+        )
+    if not has_location_access(db=db, user=current_user, location_id=camera.location_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: You are not authorized for camera location ID {camera.location_id}.",
+        )
+
+    res = await edge_bridge_service.stop_camera(camera_id=camera_id)
+    camera_service.record_camera_heartbeat(
+        db=db,
+        camera_id=camera_id,
+        heartbeat_data=CameraHeartbeat(connection_status="offline", last_error="Stopped by operator"),
+    )
+    return CameraControlResponse.model_validate(res)
 
 

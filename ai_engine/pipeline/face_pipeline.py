@@ -6,6 +6,7 @@ and Calibrated Biometric Verification.
 import logging
 import math
 import sys
+import threading
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
@@ -29,9 +30,11 @@ from ai_engine.config import (
 
 logger = logging.getLogger(__name__)
 
-# Ensure retinaface-pytorch modules are importable
-if str(RETINAFACE_THIRD_PARTY_DIR) not in sys.path:
-    sys.path.insert(0, str(RETINAFACE_THIRD_PARTY_DIR))
+# Ensure retinaface-pytorch modules are importable at front of sys.path
+retinaface_repo_str = str(RETINAFACE_THIRD_PARTY_DIR)
+if retinaface_repo_str in sys.path:
+    sys.path.remove(retinaface_repo_str)
+sys.path.insert(0, retinaface_repo_str)
 
 try:
     from config import get_config
@@ -40,7 +43,14 @@ try:
     from utils.box_utils import decode, decode_landmarks, nms
     RETINAFACE_AVAILABLE = True
 except ImportError as e:
-    logger.warning("Could not import retinaface-pytorch components: %s", e)
+    if not (RETINAFACE_THIRD_PARTY_DIR / "config.py").exists():
+        logger.warning(
+            "Could not import retinaface-pytorch components (%s). Submodule directory appears uninitialized at %s; run 'git submodule update --init --recursive'.",
+            e,
+            RETINAFACE_THIRD_PARTY_DIR,
+        )
+    else:
+        logger.warning("Could not import retinaface-pytorch components: %s", e)
     RETINAFACE_AVAILABLE = False
 
 
@@ -96,7 +106,8 @@ class FaceProcessingPipeline:
         self.auraface_session: ort.InferenceSession | None = None
 
         # Template cache: {employee_id: normalized_512d_vector}
-        self._enrolled_templates: dict[str, np.ndarray] = {}
+        self._enrolled_templates: dict[str, list[np.ndarray]] = {}
+        self._templates_lock = threading.RLock()
         self._reference_landmarks = np.array(REFERENCE_5PTS, dtype=np.float32)
 
         self._load_models()
@@ -157,22 +168,61 @@ class FaceProcessingPipeline:
             except Exception as e:
                 logger.warning("Could not load employee templates from %s: %s", self.template_path, e)
 
-    def set_enrolled_templates(self, templates: dict[str, list[float] | np.ndarray]):
-        """Dynamically update template cache from backend or database."""
-        self._enrolled_templates.clear()
-        for eid, vec in templates.items():
-            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
-            norm = np.linalg.norm(arr)
-            if norm > 1e-6 and arr.shape[0] == 512:
-                self._enrolled_templates[str(eid)] = arr / norm
+    def set_enrolled_templates(
+        self,
+        templates: dict[str, list[float] | np.ndarray | list[list[float]] | list[np.ndarray]],
+    ):
+        """
+        Atomically and safely update in-memory template cache from backend sync.
+        Supports either a single 512D vector per employee or multiple angle vectors per employee.
+        """
+        new_templates: dict[str, list[np.ndarray]] = {}
+        for eid, raw in templates.items():
+            try:
+                arr = np.asarray(raw, dtype=np.float32)
+            except (TypeError, ValueError):
+                continue
+
+            vectors: list[np.ndarray] = []
+            if arr.ndim == 1 and arr.shape[0] == 512:
+                vectors = [arr]
+            elif arr.ndim == 2 and arr.shape[1] == 512:
+                vectors = [arr[i] for i in range(arr.shape[0])]
+            else:
+                continue
+
+            valid_vecs: list[np.ndarray] = []
+            for vec in vectors:
+                if not np.isfinite(vec).all():
+                    continue
+                norm = float(np.linalg.norm(vec))
+                if norm > 1e-6:
+                    valid_vecs.append(vec / norm)
+
+            if valid_vecs:
+                new_templates[str(eid)] = valid_vecs
+
+        with self._templates_lock:
+            self._enrolled_templates = new_templates
+
+    @property
+    def enrolled_template_count(self) -> int:
+        """Return count of active in-memory employee templates."""
+        with self._templates_lock:
+            return len(self._enrolled_templates)
 
     @torch.inference_mode()
     def detect_face_and_landmarks(
         self,
-        image: np.ndarray,
+        image: np.ndarray | None,
     ) -> tuple[tuple[float, float, float, float] | None, list[list[float]] | None, float]:
         """Detect the most prominent face and extract 5 landmark points."""
-        if self.retinaface_model is None or self.retinaface_cfg is None:
+        if (
+            self.retinaface_model is None
+            or self.retinaface_cfg is None
+            or image is None
+            or image.size == 0
+        ):
             return None, None, 0.0
 
         h, w = image.shape[:2]
@@ -237,11 +287,17 @@ class FaceProcessingPipeline:
         detections = detections[keep]
         landmarks_np = landmarks_np[keep]
 
-        best_box = detections[0][:4].tolist()
+        x1, y1, x2, y2 = detections[0][:4].tolist()
+        best_box = (
+            max(0.0, min(float(w), x1)),
+            max(0.0, min(float(h), y1)),
+            max(0.0, min(float(w), x2)),
+            max(0.0, min(float(h), y2)),
+        )
         best_score = float(detections[0][4])
         best_landmarks = landmarks_np[0].reshape(5, 2).tolist()
 
-        return tuple(best_box), best_landmarks, best_score
+        return best_box, best_landmarks, best_score
 
     def align_face_112x112(
         self,
@@ -251,6 +307,12 @@ class FaceProcessingPipeline:
         """Apply similarity transform to crop and warp face to 112x112 canonical reference."""
         try:
             pts = np.array(landmarks, dtype=np.float32)
+            if pts.shape != (5, 2) or not np.isfinite(pts).all():
+                return None
+            # Reject degenerate / impossibly small inter-ocular distance (unreliable occluded crops)
+            eye_dist = float(np.linalg.norm(pts[1] - pts[0]))
+            if eye_dist < 8.0:
+                return None
             M, inliers = cv2.estimateAffinePartial2D(pts, self._reference_landmarks)
             if M is None:
                 return None
@@ -291,17 +353,20 @@ class FaceProcessingPipeline:
         Evaluate 512D embedding against pre-loaded employee templates via cosine similarity.
         Returns: (matched_employee_id, max_similarity, classification)
         """
-        if not self._enrolled_templates:
-            return None, 0.0, "unknown"
+        with self._templates_lock:
+            if not self._enrolled_templates:
+                return None, 0.0, "unknown"
+            templates_snapshot = list(self._enrolled_templates.items())
 
         best_id = None
         best_sim = -1.0
 
-        for emp_id, tmpl in self._enrolled_templates.items():
-            sim = float(np.dot(embedding, tmpl))
-            if sim > best_sim:
-                best_sim = sim
-                best_id = emp_id
+        for emp_id, tmpls in templates_snapshot:
+            for tmpl in tmpls:
+                sim = float(np.dot(embedding, tmpl))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_id = emp_id
 
         if best_sim >= self.match_threshold:
             classification = "recognized"

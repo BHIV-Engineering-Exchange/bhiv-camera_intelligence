@@ -1,0 +1,8 @@
+# Tuned ByteTrack configuration for Camera Intelligence multi-orientation tracking
+tracker_type: bytetrack
+track_high_thresh: 0.30   # First-stage match covers front, side, and back-facing detections
+track_low_thresh: 0.10    # Second-stage association recovers occluded/profile tracks cleanly
+new_track_thresh: 0.35    # Allows valid >=0.35 detections to initialize tracks without drops
+track_buffer: 45          # Retains lost tracks across temporary occlusions before expiring ID
+match_thresh: 0.85        # Association IoU/cost window tolerant to 5 FPS frame sampling motion
+fuse_score: True          # Fuse detection score with motion/IoU for smoother ID continuity

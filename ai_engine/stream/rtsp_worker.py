@@ -47,6 +47,7 @@ class RTSPStreamWorker:
         # Thread-safe single-frame latest cache for zero-overhead multi-viewer streaming
         self._latest_frame: FrameItem | None = None
         self._latest_frame_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._on_status_change: Callable[[int, CameraStatus, str | None], None] | None = None
         self._prev_status: CameraStatus = CameraStatus.STOPPED
 
@@ -90,30 +91,39 @@ class RTSPStreamWorker:
             return self._latest_frame
 
     def start(self):
-        """Start the stream worker thread."""
-        if self.is_running:
-            logger.warning("Camera %s worker is already running.", self.config.camera_code)
-            return
+        """Start the stream worker thread (idempotent per camera_id)."""
+        with self._state_lock:
+            if self.is_running:
+                logger.warning("Camera %s worker is already running.", self.config.camera_code)
+                return
 
-        self._stop_event.clear()
-        self.health.started_at = time.time()
-        self._set_status(CameraStatus.CONNECTING)
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name=f"RTSPWorker-{self.config.camera_code}",
-            daemon=True,
-        )
-        self._thread.start()
-        logger.info("Started camera worker for %s (URI: %s)", self.config.camera_code, sanitize_stream_uri(self.config.stream_uri))
+            self._stop_event.clear()
+            self.buffer.reopen()
+            with self._latest_frame_lock:
+                self._latest_frame = None
+            self.health.last_error = None
+            self.health.started_at = time.time()
+            self._set_status(CameraStatus.CONNECTING)
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name=f"RTSPWorker-{self.config.camera_code}",
+                daemon=True,
+            )
+            self._thread.start()
+            logger.info("Started camera worker for %s (URI: %s)", self.config.camera_code, sanitize_stream_uri(self.config.stream_uri))
 
-    def stop(self, timeout: float = 3.0):
-        """Signal worker to stop and wait for thread termination."""
-        self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
+    def stop(self, timeout: float = 3.0, reason: str | None = None):
+        """Signal worker to stop, wait for thread termination, and release VideoCapture."""
+        with self._state_lock:
+            self._stop_event.set()
+            thread = self._thread
+        if thread and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=timeout)
         self._release_capture()
+        with self._latest_frame_lock:
+            self._latest_frame = None
         self.buffer.close()
-        self._set_status(CameraStatus.STOPPED)
+        self._set_status(CameraStatus.STOPPED, error_msg=reason)
         logger.info("Stopped camera worker for %s", self.config.camera_code)
 
     def _release_capture(self):

@@ -11,8 +11,6 @@ import {
 
 import { faceEnrollmentService } from '@/services/faceEnrollmentService'
 import {
-  generateCalibratedUnitVector,
-  validateVectorL2Norm,
   SUPPORTED_IMAGE_TYPES,
   MAX_IMAGE_SIZE_BYTES,
 } from '@/utils/biometricUtils'
@@ -31,7 +29,7 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([])
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [imageMeta, setImageMeta] = useState<{ width: number; height: number; sizeKb: number } | null>(null)
   const [isPrimary, setIsPrimary] = useState(true)
@@ -45,31 +43,40 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
 
   if (!isOpen || !employee) return null
 
-  const handleFileChange = (file: File) => {
+  const handleFilesChange = (incoming: FileList | File[]) => {
     setFormError(null)
+    const filesArr = Array.from(incoming).slice(0, 5)
+    if (filesArr.length === 0) return
 
-    if (!SUPPORTED_IMAGE_TYPES.includes(file.type)) {
-      setFormError('Unsupported file type. Please upload a standard JPEG, PNG, or WebP portrait.')
-      return
+    for (const file of filesArr) {
+      if (!SUPPORTED_IMAGE_TYPES.includes(file.type)) {
+        setFormError('Unsupported file type. Please upload JPEG, PNG, or WebP portraits.')
+        return
+      }
+      if (file.size > MAX_IMAGE_SIZE_BYTES) {
+        setFormError(`Image file "${file.name}" exceeds 5MB size limit.`)
+        return
+      }
     }
 
-    if (file.size > MAX_IMAGE_SIZE_BYTES) {
-      setFormError('Image file exceeds 5MB size limit.')
-      return
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl)
     }
 
-    setSelectedFile(file)
+    const primaryFile = filesArr[0]
+    setSelectedFiles(filesArr)
+    setSampleCount(filesArr.length)
 
-    const objectUrl = URL.createObjectURL(file)
+    const objectUrl = URL.createObjectURL(primaryFile)
     setPreviewUrl(objectUrl)
 
-    // Inspect image resolution
+    // Inspect primary image resolution
     const img = new Image()
     img.onload = () => {
       setImageMeta({
         width: img.width,
         height: img.height,
-        sizeKb: Math.round(file.size / 1024),
+        sizeKb: Math.round(primaryFile.size / 1024),
       })
     }
     img.src = objectUrl
@@ -77,8 +84,8 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleFileChange(e.dataTransfer.files[0])
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFilesChange(e.dataTransfer.files)
     }
   }
 
@@ -90,9 +97,10 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
     if (previewUrl) {
       URL.revokeObjectURL(previewUrl)
     }
-    setSelectedFile(null)
+    setSelectedFiles([])
     setPreviewUrl(null)
     setImageMeta(null)
+    setSampleCount(1)
     if (fileInputRef.current) {
       fileInputRef.current.value = ''
     }
@@ -102,38 +110,26 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
     e.preventDefault()
     setFormError(null)
 
-    if (!selectedFile) {
-      setFormError('Please select or upload an enrollment portrait photo.')
+    if (selectedFiles.length === 0) {
+      setFormError('Please select or upload at least one enrollment portrait photo.')
       return
     }
 
     setIsSubmitting(true)
-    setProgressStage('Validating image and generating AuraFace 512D unit vector...')
+    setProgressStage(
+      selectedFiles.length > 1
+        ? `Running RetinaFace & AuraFace multi-angle extraction across ${selectedFiles.length} portraits...`
+        : 'Running RetinaFace landmark alignment & AuraFace 512D extraction...'
+    )
 
     try {
-      // 1. Generate calibrated 512D unit embedding vector
-      const seedString = `${selectedFile.name}_${selectedFile.size}_${employee.id}_${Date.now()}`
-      const embedding = generateCalibratedUnitVector(seedString)
-
-      // 2. Validate L2 normalization
-      const { isValid, norm } = validateVectorL2Norm(embedding)
-      if (!isValid) {
-        throw new Error(`Vector normalization anomaly detected (norm: ${norm.toFixed(4)}).`)
-      }
-
-      setProgressStage('Submitting biometric template to backend registry...')
-
-      // 3. Post to backend face enrollment endpoint
-      await faceEnrollmentService.enrollFaceTemplate(employee.id, {
-        embedding,
-        model_name: 'auraface_v1_glintr100',
-        model_version: 'v1',
+      await faceEnrollmentService.enrollFaceFromImage(employee.id, selectedFiles, {
         is_template: isPrimary,
         sample_count: sampleCount,
-        quality_score: 0.95,
-        source_image_ref: selectedFile.name,
         is_active: true,
       })
+
+      setProgressStage('Syncing biometric template with Edge AI Engine...')
 
       setProgressStage('Biometric enrollment successful!')
       handleClearImage()
@@ -237,18 +233,19 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => e.target.files?.[0] && handleFileChange(e.target.files[0])}
+                  onChange={(e) => e.target.files && e.target.files.length > 0 && handleFilesChange(e.target.files)}
                   className="hidden"
                 />
                 <div className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400 mb-3 border border-emerald-500/20">
                   <Upload className="h-6 w-6" />
                 </div>
                 <p className="text-xs font-semibold text-slate-200">
-                  Click to select or drag and drop reference portrait
+                  Click to select or drag and drop 1 to 5 consented portraits
                 </p>
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Supports JPEG, PNG, or WebP. Frontal angle, unobstructed face, max 5MB.
+                  Supports JPEG, PNG, or WebP across frontal &amp; side angles, max 5MB each.
                 </p>
               </div>
             ) : (
@@ -272,13 +269,20 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
                 <div className="space-y-2 text-[11px] w-full">
                   <div className="flex items-center gap-2 text-emerald-400 font-semibold">
                     <CheckCircle2 className="h-4 w-4" />
-                    <span>Portrait Loaded Successfully</span>
+                    <span>
+                      {selectedFiles.length > 1
+                        ? `${selectedFiles.length} Portrait Angles Selected`
+                        : 'Portrait Loaded Successfully'}
+                    </span>
                   </div>
                   <div className="grid grid-cols-2 gap-2 text-slate-400">
                     <div>
-                      File Name:{' '}
-                      <strong className="text-slate-200 block truncate" title={selectedFile?.name}>
-                        {selectedFile?.name}
+                      File(s):{' '}
+                      <strong
+                        className="text-slate-200 block truncate"
+                        title={selectedFiles.map((f) => f.name).join(', ')}
+                      >
+                        {selectedFiles.map((f) => f.name).join(', ')}
                       </strong>
                     </div>
                     <div>
@@ -379,7 +383,7 @@ export const FaceEnrollmentModal: React.FC<FaceEnrollmentModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || !selectedFile}
+              disabled={isSubmitting || selectedFiles.length === 0}
               className="flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 font-semibold text-white hover:bg-emerald-500 transition-colors disabled:opacity-50"
             >
               {isSubmitting ? (

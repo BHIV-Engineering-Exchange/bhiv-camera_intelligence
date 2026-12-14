@@ -75,9 +75,9 @@ class CameraHeartbeatClient:
     ) -> bool:
         """Post a single camera heartbeat to FastAPI backend."""
         with self._lock:
-            # Map edge status to backend allowed connection_status
+            # Map edge status to backend allowed connection_status (online|offline|degraded|unknown)
             normalized_status = status_str.lower()
-            if normalized_status == "connecting":
+            if normalized_status in ("connecting", "stopped"):
                 normalized_status = "offline"
 
             self._last_reported_status[camera_id] = normalized_status
@@ -113,7 +113,7 @@ class CameraHeartbeatClient:
 
         for h in health_list:
             status_val = h.status.value.lower()
-            if status_val == "connecting":
+            if status_val in ("connecting", "stopped"):
                 status_val = "offline"
 
             with self._lock:

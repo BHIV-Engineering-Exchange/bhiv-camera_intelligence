@@ -161,29 +161,34 @@ class CameraStreamManager:
         return False
 
     def start_camera(self, camera_id: int) -> bool:
-        """Start streaming for a specific camera."""
+        """Start streaming for a specific camera (prevents duplicate worker threads)."""
         with self._lock:
             worker = self._workers.get(camera_id)
         if worker:
-            worker.start()
+            if not worker.is_running:
+                worker.start()
             return True
         return False
 
-    def stop_camera(self, camera_id: int) -> bool:
-        """Stop streaming for a specific camera."""
+    def stop_camera(self, camera_id: int, reason: str | None = None) -> bool:
+        """Stop streaming for a specific camera and release its capture resource."""
         with self._lock:
             worker = self._workers.get(camera_id)
         if worker:
-            worker.stop()
+            worker.stop(reason=reason)
             return True
         return False
 
-    def start_all(self):
-        """Start all registered camera workers."""
+    def start_all(self, should_start: Callable[[CameraConfig], bool] | None = None):
+        """Start all eligible registered camera workers."""
         with self._lock:
             workers = list(self._workers.values())
         for worker in workers:
-            if worker.config.is_active:
+            if not worker.config.is_active:
+                continue
+            if should_start is not None and not should_start(worker.config):
+                continue
+            if not worker.is_running:
                 worker.start()
 
     def stop_all(self, timeout: float = 3.0):

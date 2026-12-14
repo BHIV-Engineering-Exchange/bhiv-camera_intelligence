@@ -7,6 +7,9 @@ import type {
   CameraQueryParams,
   PaginatedResponse,
   WorkstationZoneSummary,
+  WebcamPreferencesResponse,
+  WebcamPreferencesUpdatePayload,
+  CameraControlResponse,
 } from '@/types/api'
 
 export const cameraService = {
@@ -60,5 +63,35 @@ export const cameraService = {
   getStreamUrl(cameraId: number, fps = 15, quality = 75): string {
     const baseUrl = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
     return `${baseUrl}/api/v1/cameras/${cameraId}/stream?fps=${fps}&quality=${quality}`
+  },
+
+  async getWebcamPreferences(): Promise<WebcamPreferencesResponse> {
+    const response = await apiClient.get<WebcamPreferencesResponse>('/api/v1/cameras/webcam-preferences')
+    return response.data
+  },
+
+  async updateWebcamPreferences(
+    payload: WebcamPreferencesUpdatePayload
+  ): Promise<WebcamPreferencesResponse> {
+    const response = await apiClient.post<WebcamPreferencesResponse>(
+      '/api/v1/cameras/webcam-preferences',
+      payload
+    )
+    return response.data
+  },
+
+  async startCamera(cameraId: number, grantConsent = false): Promise<CameraControlResponse> {
+    const response = await apiClient.post<CameraControlResponse>(
+      `/api/v1/cameras/${cameraId}/start`,
+      { grant_consent: grantConsent }
+    )
+    return response.data
+  },
+
+  async stopCamera(cameraId: number): Promise<CameraControlResponse> {
+    const response = await apiClient.post<CameraControlResponse>(
+      `/api/v1/cameras/${cameraId}/stop`
+    )
+    return response.data
   },
 }

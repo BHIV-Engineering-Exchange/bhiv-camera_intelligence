@@ -124,3 +124,9 @@ class BoundedFrameBuffer:
             self._closed = True
             self._deque.clear()
             self._not_empty.notify_all()
+
+    def reopen(self):
+        """Reopen a previously closed buffer so a stopped camera worker can restart cleanly."""
+        with self._lock:
+            self._closed = False
+            self._deque.clear()
