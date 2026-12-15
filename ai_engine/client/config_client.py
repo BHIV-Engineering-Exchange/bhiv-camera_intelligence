@@ -202,13 +202,34 @@ class BackendConfigClient:
             if env_val:
                 return env_val
 
-        # 4. Fallbacks based on camera code or stream type
+        # 4. Safe direct non-credential references (webcam index, clean URI, or local file path)
+        stream_type = camera_data.get("stream_type", "rtsp")
+        if secret_ref:
+            clean_ref = secret_ref.strip()
+            has_inline_creds = (
+                "://" in clean_ref and "@" in clean_ref.split("://", 1)[1].split("/", 1)[0]
+            )
+            if stream_type == "webcam" and clean_ref.isdigit():
+                return clean_ref
+            if (
+                not has_inline_creds
+                and clean_ref.lower().startswith(("rtsp://", "http://", "https://", "onvif://"))
+            ):
+                return clean_ref
+            if (
+                stream_type == "file"
+                and not has_inline_creds
+                and "://" not in clean_ref
+                and ("/" in clean_ref or "\\" in clean_ref or "." in clean_ref)
+            ):
+                return clean_ref
+
+        # 5. Fallbacks based on camera code or stream type
         code = camera_data.get("camera_code", "cam")
         env_cam_code = os.getenv(f"RTSP_{code.upper()}_URI")
         if env_cam_code:
             return env_cam_code
 
-        stream_type = camera_data.get("stream_type", "rtsp")
         if stream_type == "webcam":
             return "0"
         elif stream_type == "file":

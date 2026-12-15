@@ -11,6 +11,7 @@ from app.api.v1.endpoints.schedules import router as schedules_router
 from app.api.v1.endpoints.face_enrollments import router as face_enrollments_router
 from app.api.v1.endpoints.events import router as events_router
 from app.api.v1.endpoints.alerts import router as alerts_router
+from app.api.v1.endpoints.system import router as system_router
 
 api_router = APIRouter()
 
@@ -27,3 +28,4 @@ api_router.include_router(schedules_router)
 api_router.include_router(face_enrollments_router)
 api_router.include_router(events_router, prefix="/events", tags=["Detection Events"])
 api_router.include_router(alerts_router, prefix="/alerts", tags=["Security & Operational Alerts"])
+api_router.include_router(system_router, prefix="/system", tags=["System & AI Telemetry"])

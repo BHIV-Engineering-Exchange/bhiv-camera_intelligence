@@ -10,6 +10,8 @@ import type {
   WebcamPreferencesResponse,
   WebcamPreferencesUpdatePayload,
   CameraControlResponse,
+  CameraTestConnectionPayload,
+  CameraTestConnectionResponse,
 } from '@/types/api'
 
 export const cameraService = {
@@ -80,10 +82,27 @@ export const cameraService = {
     return response.data
   },
 
-  async startCamera(cameraId: number, grantConsent = false): Promise<CameraControlResponse> {
+  async testConnection(
+    payload: CameraTestConnectionPayload
+  ): Promise<CameraTestConnectionResponse> {
+    const response = await apiClient.post<CameraTestConnectionResponse>(
+      '/api/v1/cameras/test-connection',
+      payload
+    )
+    return response.data
+  },
+
+  async startCamera(
+    cameraId: number,
+    grantConsent = false,
+    streamUri?: string | null
+  ): Promise<CameraControlResponse> {
     const response = await apiClient.post<CameraControlResponse>(
       `/api/v1/cameras/${cameraId}/start`,
-      { grant_consent: grantConsent }
+      {
+        grant_consent: grantConsent,
+        ...(streamUri && streamUri.trim() ? { stream_uri: streamUri.trim() } : {}),
+      }
     )
     return response.data
   },

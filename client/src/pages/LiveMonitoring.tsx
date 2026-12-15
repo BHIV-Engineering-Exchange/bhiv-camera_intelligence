@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Video, Plus, Camera as CameraIcon, ShieldCheck, Square, Play, PowerOff } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { cn } from '@/lib/utils'
 import { cameraService } from '@/services/cameraService'
 import { locationService } from '@/services/locationService'
@@ -30,16 +30,14 @@ const LAYOUT_GRID_CLASSES: Record<GridLayout, string> = {
 
 export const LiveMonitoring: React.FC = () => {
   const gridContainerRef = useRef<HTMLDivElement>(null)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const focusParamId = Number(searchParams.get('cameraId'))
+  const requestedCameraId = Number.isFinite(focusParamId) && focusParamId > 0 ? focusParamId : null
 
   // Layout & Slot State
   const [layout, setLayout] = useState<GridLayout>('2x2')
-  const [selectedCameraIds, setSelectedCameraIds] = useState<(number | null)[]>([
-    null,
-    null,
-    null,
-    null,
-  ])
-  const [selectedCameraForFocus, setSelectedCameraForFocus] = useState<number | null>(null)
+  const [manualCameraIds, setManualCameraIds] = useState<(number | null)[] | null>(null)
+  const [selectedCameraForFocus, setSelectedCameraForFocus] = useState<number | null>(() => requestedCameraId)
 
   // Filter States
   const [selectedLocation, setSelectedLocation] = useState<string>('all')
@@ -207,36 +205,45 @@ export const LiveMonitoring: React.FC = () => {
     }
   }
 
-  // Auto-initialize grid slots once when cameras load
-  const hasAutoPopulatedRef = useRef<boolean>(false)
-  useEffect(() => {
-    if (!hasAutoPopulatedRef.current && cameras.length > 0) {
-      hasAutoPopulatedRef.current = true
-      const maxSlots = LAYOUT_SLOT_COUNTS[layout]
-      const initialIds: (number | null)[] = []
-      for (let i = 0; i < maxSlots; i++) {
-        initialIds.push(cameras[i] ? cameras[i].id : null)
-      }
-      setSelectedCameraIds(initialIds)
+  // Derive initial slots cleanly without triggering cascading setState in effects
+  const selectedCameraIds: (number | null)[] = useMemo(() => {
+    const maxSlots = LAYOUT_SLOT_COUNTS[layout]
+    if (manualCameraIds !== null) {
+      const next = [...manualCameraIds]
+      while (next.length < maxSlots) next.push(null)
+      return next.slice(0, maxSlots)
     }
-  }, [cameras, layout])
+    if (cameras.length === 0) {
+      return new Array(maxSlots).fill(null)
+    }
+    const orderedIds =
+      requestedCameraId && cameras.some((c) => c.id === requestedCameraId)
+        ? [requestedCameraId, ...cameras.filter((c) => c.id !== requestedCameraId).map((c) => c.id)]
+        : cameras.map((c) => c.id)
+    const initialIds: (number | null)[] = []
+    for (let i = 0; i < maxSlots; i++) {
+      initialIds.push(orderedIds[i] ?? null)
+    }
+    return initialIds
+  }, [manualCameraIds, cameras, layout, requestedCameraId])
+
+  // Clear ?cameraId= from URL once cameras have loaded so reload starts fresh
+  useEffect(() => {
+    if (requestedCameraId && cameras.some((c) => c.id === requestedCameraId)) {
+      searchParams.delete('cameraId')
+      setSearchParams(searchParams, { replace: true })
+    }
+  }, [cameras, requestedCameraId, searchParams, setSearchParams])
 
   // Adjust slots when layout changes
   const handleLayoutChange = (newLayout: GridLayout) => {
-    setLayout(newLayout)
     const newCount = LAYOUT_SLOT_COUNTS[newLayout]
-    setSelectedCameraIds((prev) => {
-      const next = [...prev]
-      if (next.length < newCount) {
-        // Expand slots
-        while (next.length < newCount) {
-          next.push(null)
-        }
-      } else if (next.length > newCount) {
-        // Shrink slots
-        return next.slice(0, newCount)
-      }
-      return next
+    setLayout(newLayout)
+    setManualCameraIds((prev) => {
+      const base = prev ?? selectedCameraIds
+      const next = [...base]
+      while (next.length < newCount) next.push(null)
+      return next.slice(0, newCount)
     })
   }
 
@@ -250,20 +257,20 @@ export const LiveMonitoring: React.FC = () => {
     for (let i = 0; i < maxSlots; i++) {
       newSlots.push(candidates[i] ? candidates[i].id : null)
     }
-    setSelectedCameraIds(newSlots)
+    setManualCameraIds(newSlots)
   }
 
   // Clear grid
   const handleClearGrid = () => {
     const maxSlots = LAYOUT_SLOT_COUNTS[layout]
-    setSelectedCameraIds(new Array(maxSlots).fill(null))
+    setManualCameraIds(new Array(maxSlots).fill(null))
     setSelectedCameraForFocus(null)
   }
 
   // Assign specific camera to a specific slot index
   const handleAssignToSlot = (slotIndex: number, cameraId: number | null) => {
-    setSelectedCameraIds((prev) => {
-      const updated = [...prev]
+    setManualCameraIds((prev) => {
+      const updated = [...(prev ?? selectedCameraIds)]
       updated[slotIndex] = cameraId
       return updated
     })
@@ -276,7 +283,7 @@ export const LiveMonitoring: React.FC = () => {
     for (let i = 0; i < maxSlots; i++) {
       newSlots.push(selectedIds[i] ?? null)
     }
-    setSelectedCameraIds(newSlots)
+    setManualCameraIds(newSlots)
   }
 
   const assignedCount = selectedCameraIds.filter((id) => id !== null).length
@@ -468,11 +475,11 @@ export const LiveMonitoring: React.FC = () => {
                 To start live video monitoring and AI telemetry analysis, register your CCTV camera infrastructure in the Camera Management module.
               </p>
               <Link
-                to="/cameras"
+                to="/cameras?add=1"
                 className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white transition-colors shadow-lg shadow-cyan-600/20"
               >
                 <Plus className="h-4 w-4" />
-                Register Cameras Now
+                Add Camera Now
               </Link>
             </div>
           )}

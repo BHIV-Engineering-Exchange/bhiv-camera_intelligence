@@ -38,3 +38,14 @@ class LogoutResponse(BaseModel):
         "Successfully logged out. Please remove stored authentication tokens from client storage."
     )
 
+
+class ChangePasswordRequest(BaseModel):
+    """Authenticated user password rotation request."""
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class ChangePasswordResponse(BaseModel):
+    status: str = "success"
+    message: str = "Password updated successfully."
+

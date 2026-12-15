@@ -121,8 +121,9 @@ const WorkstationEditForm: React.FC<WorkstationEditFormProps> = ({
   const humanDuration = `${minutes}m ${remainingSeconds > 0 ? `${remainingSeconds}s` : ''}`
 
   return (
-    <form onSubmit={handleSubmit} className="p-6 space-y-5 text-xs font-mono">
-      {formError && (
+    <form onSubmit={handleSubmit} className="flex flex-1 flex-col min-h-0 text-xs font-mono">
+      <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        {formError && (
         <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-rose-300">
           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
           <div className="text-[11px] leading-relaxed">{formError}</div>
@@ -236,11 +237,13 @@ const WorkstationEditForm: React.FC<WorkstationEditFormProps> = ({
         <PolygonEditorCanvas
           points={polygonPoints}
           onChange={(pts) => setPolygonPoints(pts)}
+          cameraId={cameraId}
         />
+      </div>
       </div>
 
       {/* Footer Actions */}
-      <div className="flex items-center justify-end gap-3 border-t border-[#1b2331] pt-4">
+      <div className="flex shrink-0 items-center justify-end gap-3 border-t border-[#1b2331] bg-[#090d14] px-6 py-4">
         <button
           type="button"
           onClick={onClose}
@@ -280,10 +283,10 @@ export const WorkstationEditModal: React.FC<WorkstationEditModalProps> = ({
   if (!isOpen || !zone) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="relative w-full max-w-3xl rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden my-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+      <div className="relative flex flex-col w-full max-w-3xl max-h-[90vh] rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
               <Edit2 className="h-4 w-4" />

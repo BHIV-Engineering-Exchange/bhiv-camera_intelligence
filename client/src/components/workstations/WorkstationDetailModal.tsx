@@ -54,10 +54,10 @@ export const WorkstationDetailModal: React.FC<WorkstationDetailModalProps> = ({
   const humanDuration = `${minutes}m ${remainingSeconds > 0 ? `${remainingSeconds}s` : ''}`
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="relative w-full max-w-3xl rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden my-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+      <div className="relative flex flex-col w-full max-w-3xl max-h-[90vh] rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
               <Monitor className="h-4 w-4" />
@@ -94,7 +94,7 @@ export const WorkstationDetailModal: React.FC<WorkstationDetailModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="p-6 text-xs font-mono">
+        <div className="flex-1 overflow-y-auto p-6 text-xs font-mono">
           {isLoading ? (
             <div className="py-16 text-center text-slate-400">
               <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-emerald-500 border-t-transparent mb-3" />
@@ -184,6 +184,7 @@ export const WorkstationDetailModal: React.FC<WorkstationDetailModalProps> = ({
                   points={zone.polygon_points as [number, number][]}
                   onChange={() => {}}
                   readOnly={true}
+                  cameraId={zone.camera_id}
                 />
               </div>
 

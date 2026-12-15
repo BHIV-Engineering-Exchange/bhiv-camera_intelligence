@@ -1,11 +1,14 @@
 import math
+import os
 from typing import Annotated
+from urllib.parse import quote, urlparse, urlunparse
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.models.user import User
+from app.models.camera import Camera
 from app.schemas.camera import (
     CameraCreate,
     CameraUpdate,
@@ -18,6 +21,8 @@ from app.schemas.camera import (
     WebcamPreferencesResponse,
     CameraStartRequest,
     CameraControlResponse,
+    CameraTestConnectionRequest,
+    CameraTestConnectionResponse,
 )
 from app.schemas.common import PaginatedResponse
 from app.api.deps import (
@@ -26,7 +31,12 @@ from app.api.deps import (
     require_location_admin,
     has_location_access,
 )
-from app.services import camera_service
+from app.services import camera_service, dvr_service
+from app.services.rtsp_resolver import (
+    resolve_dvr_channel_rtsp,
+    RTSPResolverError,
+    sanitize_rtsp_url,
+)
 from app.services.edge_bridge_service import edge_bridge_service
 
 router = APIRouter()
@@ -90,6 +100,102 @@ def create_camera(
         db=db, data=data, current_user=current_user
     )
     return camera_service.format_camera_detail(db=db, camera=camera)
+
+
+@router.post(
+    "/test-connection",
+    response_model=CameraTestConnectionResponse,
+    summary="Test camera stream connectivity before or after registration",
+    description="Probes webcam, RTSP, ONVIF, DVR channel, or video file connectivity via Edge without storing plaintext credentials.",
+)
+async def test_camera_connection(
+    payload: CameraTestConnectionRequest,
+    current_user: Annotated[User, Depends(require_location_admin)],
+    db: Annotated[Session, Depends(get_db)],
+) -> CameraTestConnectionResponse:
+    target_uri: str | None = None
+    webcam_idx: int | None = payload.webcam_index
+
+    if payload.camera_type == "webcam":
+        if webcam_idx is None:
+            webcam_idx = 0
+    elif payload.camera_type == "dvr":
+        if not payload.dvr_device_id or not payload.channel_number:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="DVR device ID and channel number are required to test a DVR/NVR channel.",
+            )
+        dvr = dvr_service.get_dvr_device_by_id(db=db, dvr_id=payload.dvr_device_id)
+        if not dvr:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"DVR device with ID {payload.dvr_device_id} not found.",
+            )
+        if not has_location_access(db=db, user=current_user, location_id=dvr.location_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: You are not authorized for DVR location ID {dvr.location_id}.",
+            )
+        synthetic_channel = Camera(
+            id=0,
+            camera_code=f"{dvr.device_code}-CH{payload.channel_number:02d}",
+            name="Probe Channel",
+            location_id=dvr.location_id,
+            dvr_device_id=dvr.id,
+            channel_number=payload.channel_number,
+            is_active=True,
+        )
+        try:
+            resolved = resolve_dvr_channel_rtsp(
+                dvr=dvr,
+                channel=synthetic_channel,
+                stream_type=payload.stream_variant,
+            )
+            target_uri = resolved.connection_uri or resolved.safe_rtsp_url
+        except RTSPResolverError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            )
+    else:
+        raw_url = (payload.stream_url or "").strip()
+        if not raw_url and payload.stream_secret_ref:
+            env_val = os.getenv(payload.stream_secret_ref.strip())
+            if env_val:
+                raw_url = env_val.strip()
+            elif "://" in payload.stream_secret_ref or payload.camera_type == "file":
+                raw_url = payload.stream_secret_ref.strip()
+
+        if not raw_url:
+            return CameraTestConnectionResponse(
+                connected=False,
+                edge_online=False,
+                status="invalid",
+                message="Provide a valid stream URL or secret reference key to test.",
+            )
+
+        if payload.username and payload.username.strip() and "://" in raw_url:
+            parsed = urlparse(raw_url)
+            if parsed.hostname:
+                user_q = quote(payload.username.strip(), safe="")
+                pass_q = quote(payload.password or "", safe="")
+                netloc = f"{user_q}:{pass_q}@{parsed.hostname}"
+                if parsed.port:
+                    netloc = f"{netloc}:{parsed.port}"
+                target_uri = urlunparse(
+                    (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+                )
+        if target_uri is None:
+            target_uri = raw_url
+
+    result = await edge_bridge_service.test_connection(
+        camera_type=payload.camera_type,
+        stream_uri=target_uri,
+        webcam_index=webcam_idx,
+    )
+    if result.get("safe_target") is None and target_uri:
+        result["safe_target"] = sanitize_rtsp_url(target_uri)
+    return CameraTestConnectionResponse.model_validate(result)
 
 
 @router.get(
@@ -422,7 +528,18 @@ async def start_camera_capture(
     res = await edge_bridge_service.start_camera(
         camera_id=camera_id,
         grant_consent=bool(payload.grant_consent) if payload else False,
+        stream_uri=payload.stream_uri if payload else None,
     )
+    edge_status = res.get("connection_status")
+    if edge_status in ("online", "offline", "degraded"):
+        camera_service.record_camera_heartbeat(
+            db=db,
+            camera_id=camera_id,
+            heartbeat_data=CameraHeartbeat(
+                connection_status=edge_status,
+                last_error=res.get("last_error"),
+            ),
+        )
     return CameraControlResponse.model_validate(res)
 
 

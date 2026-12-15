@@ -193,6 +193,11 @@ class WebcamPreferencesResponse(BaseModel):
 
 class CameraStartRequest(BaseModel):
     grant_consent: bool = False
+    stream_uri: str | None = Field(
+        None,
+        max_length=500,
+        description="Optional transient runtime stream URI forwarded directly to Edge memory (never stored in DB)",
+    )
 
 
 class CameraControlResponse(BaseModel):
@@ -200,5 +205,33 @@ class CameraControlResponse(BaseModel):
     camera_id: int
     camera_code: str | None = None
     detail: str | None = None
+    connection_status: str | None = None
+    last_error: str | None = None
+    edge_online: bool | None = None
+
+
+class CameraTestConnectionRequest(BaseModel):
+    camera_type: str = Field(
+        ...,
+        pattern="^(rtsp|webcam|onvif|dvr|file)$",
+        description="Selected camera source type",
+    )
+    stream_url: str | None = Field(None, max_length=500)
+    webcam_index: int | None = Field(None, ge=0, le=16)
+    stream_secret_ref: str | None = Field(None, max_length=255)
+    username: str | None = Field(None, max_length=128)
+    password: str | None = Field(None, max_length=256)
+    dvr_device_id: int | None = Field(None, ge=1)
+    channel_number: int | None = Field(None, ge=1, le=128)
+    stream_variant: str = Field("mainstream", pattern="^(mainstream|substream)$")
+
+
+class CameraTestConnectionResponse(BaseModel):
+    connected: bool
+    edge_online: bool
+    status: str
+    message: str
+    safe_target: str | None = None
+    resolution: str | None = None
 
 

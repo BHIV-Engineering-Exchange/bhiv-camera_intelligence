@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Camera,
   Plus,
@@ -35,6 +36,8 @@ import { CameraDeactivateDialog } from '@/components/cameras/CameraDeactivateDia
 
 export const Cameras: React.FC = () => {
   const { user } = useAuth()
+  const queryClient = useQueryClient()
+  const [searchParams] = useSearchParams()
   const canManageCameras =
     user?.system_role === 'super_admin' || user?.system_role === 'location_admin'
 
@@ -60,7 +63,7 @@ export const Cameras: React.FC = () => {
   } | null>(null)
 
   // Modal states
-  const [isRegisterOpen, setIsRegisterOpen] = useState(false)
+  const [isRegisterOpen, setIsRegisterOpen] = useState(() => searchParams.get('add') === '1')
   const [editCamera, setEditCamera] = useState<CameraType | CameraDetail | null>(null)
   const [detailCameraId, setDetailCameraId] = useState<number | null>(null)
   const [deactivateCamera, setDeactivateCamera] = useState<CameraType | CameraDetail | null>(null)
@@ -189,7 +192,7 @@ export const Cameras: React.FC = () => {
               className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-mono font-semibold text-white hover:bg-emerald-500 shadow-sm transition-colors"
             >
               <Plus className="h-4 w-4" />
-              <span>REGISTER CAMERA</span>
+              <span>ADD CAMERA</span>
             </button>
           ) : (
             <div
@@ -537,7 +540,7 @@ export const Cameras: React.FC = () => {
                   className="mt-5 flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-mono font-semibold text-white hover:bg-emerald-500 transition-colors"
                 >
                   <Plus className="h-4 w-4" />
-                  <span>Register First Camera</span>
+                  <span>Add First Camera</span>
                 </button>
               ) : (
                 <p className="mt-4 text-[11px] text-slate-500 font-mono">
@@ -876,7 +879,11 @@ export const Cameras: React.FC = () => {
       <CameraRegisterModal
         isOpen={isRegisterOpen}
         onClose={() => setIsRegisterOpen(false)}
-        onSuccess={() => showSuccessFeedback('Camera sensor registered successfully.')}
+        onSuccess={() => {
+          queryClient.invalidateQueries({ queryKey: ['locations'] })
+          refreshAll()
+          showSuccessFeedback('Camera added successfully.')
+        }}
       />
 
       <CameraEditModal

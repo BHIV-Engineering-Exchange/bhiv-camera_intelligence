@@ -1,4 +1,5 @@
 import React, { useState, useRef, useCallback } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import {
   RotateCcw,
   Plus,
@@ -7,13 +8,17 @@ import {
   CheckCircle2,
   Maximize2,
   Info,
+  Camera,
+  RefreshCw,
 } from 'lucide-react'
+import { cameraService } from '@/services/cameraService'
 import { cn } from '@/lib/utils'
 
 interface PolygonEditorCanvasProps {
   points: [number, number][]
   onChange: (points: [number, number][]) => void
   readOnly?: boolean
+  cameraId?: number | null
 }
 
 const SVG_WIDTH = 1000
@@ -23,10 +28,34 @@ export const PolygonEditorCanvas: React.FC<PolygonEditorCanvasProps> = ({
   points,
   onChange,
   readOnly = false,
+  cameraId = null,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null)
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null)
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
+  const [refreshNonce, setRefreshNonce] = useState(0)
+
+  const {
+    data: snapshotDataUrl,
+    isFetching: isLoadingSnapshot,
+    isError: isSnapshotError,
+  } = useQuery({
+    queryKey: ['polygon-camera-snapshot', cameraId, refreshNonce],
+    queryFn: async () => {
+      if (!cameraId) return null
+      const blob = await cameraService.getSnapshot(cameraId, 85, 5.0)
+      return await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onloadend = () =>
+          resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => reject(new Error('Failed to decode snapshot frame'))
+        reader.readAsDataURL(blob)
+      })
+    },
+    enabled: Boolean(cameraId),
+    retry: false,
+    staleTime: 0,
+  })
 
   // Presets
   const loadRectanglePreset = () => {
@@ -139,49 +168,95 @@ export const PolygonEditorCanvas: React.FC<PolygonEditorCanvasProps> = ({
           </span>
         </div>
 
-        {!readOnly && (
-          <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {Boolean(cameraId) && (
             <button
               type="button"
-              onClick={loadRectanglePreset}
-              className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-slate-300 hover:bg-[#18202d] hover:text-white transition-colors"
-              title="Standard Desk Polygon"
+              onClick={() => setRefreshNonce((n) => n + 1)}
+              disabled={isLoadingSnapshot}
+              className="flex items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+              title="Fetch latest camera snapshot frame"
             >
-              Desk Preset
+              <RefreshCw className={cn('h-3 w-3', isLoadingSnapshot && 'animate-spin')} />
+              <span>Refresh Frame</span>
             </button>
-            <button
-              type="button"
-              onClick={loadTrapezoidPreset}
-              className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-slate-300 hover:bg-[#18202d] hover:text-white transition-colors"
-              title="Perspective / Angled Workstation"
-            >
-              Perspective Preset
-            </button>
-            <button
-              type="button"
-              onClick={clearPoints}
-              className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300 hover:bg-rose-500/20 transition-colors"
-              title="Clear all points"
-            >
-              <RotateCcw className="h-3 w-3 inline mr-1" />
-              Clear
-            </button>
-          </div>
-        )}
+          )}
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                onClick={loadRectanglePreset}
+                className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-slate-300 hover:bg-[#18202d] hover:text-white transition-colors"
+                title="Standard Desk Polygon"
+              >
+                Desk Preset
+              </button>
+              <button
+                type="button"
+                onClick={loadTrapezoidPreset}
+                className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-slate-300 hover:bg-[#18202d] hover:text-white transition-colors"
+                title="Perspective / Angled Workstation"
+              >
+                Perspective Preset
+              </button>
+              <button
+                type="button"
+                onClick={clearPoints}
+                className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300 hover:bg-rose-500/20 transition-colors"
+                title="Clear all points"
+              >
+                <RotateCcw className="h-3 w-3 inline mr-1" />
+                Clear
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* SVG Interactive Canvas */}
       <div className="relative w-full aspect-video rounded-lg border border-[#222d3f] bg-[#070a0f] overflow-hidden select-none shadow-inner">
-        {/* Notice Watermark */}
-        <div className="absolute top-2 left-3 pointer-events-none z-10 flex items-center gap-1.5 text-[10px] text-slate-500 font-mono">
-          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-pulse" />
-          <span>STATIC CALIBRATION GRID &bull; NOT A LIVE CAMERA FEED &bull; [0.0, 1.0] NORMALIZED</span>
+        {snapshotDataUrl && (
+          <img
+            src={snapshotDataUrl}
+            alt="Camera Frame Snapshot"
+            className="absolute inset-0 h-full w-full object-fill opacity-75 pointer-events-none"
+          />
+        )}
+
+        {/* Status Watermark */}
+        <div className="absolute top-2 left-3 pointer-events-none z-20 flex items-center gap-1.5 rounded bg-[#070a0f]/80 px-2 py-0.5 text-[10px] font-mono backdrop-blur-xs">
+          <span
+            className={cn(
+              'h-1.5 w-1.5 rounded-full',
+              snapshotDataUrl
+                ? 'bg-emerald-400 animate-pulse'
+                : cameraId && isSnapshotError
+                ? 'bg-amber-400'
+                : 'bg-cyan-400 animate-pulse'
+            )}
+          />
+          {snapshotDataUrl ? (
+            <span className="text-emerald-300 flex items-center gap-1">
+              <Camera className="h-3 w-3" />
+              LIVE CAMERA SNAPSHOT &bull; [0.0, 1.0] NORMALIZED
+            </span>
+          ) : cameraId && isLoadingSnapshot ? (
+            <span className="text-cyan-300">FETCHING CAMERA SNAPSHOT...</span>
+          ) : cameraId && isSnapshotError ? (
+            <span className="text-amber-300">
+              CAMERA SNAPSHOT UNAVAILABLE &bull; STATIC CALIBRATION GRID
+            </span>
+          ) : (
+            <span className="text-slate-400">
+              STATIC CALIBRATION GRID &bull; SELECT CAMERA FOR SNAPSHOT &bull; [0.0, 1.0]
+            </span>
+          )}
         </div>
 
         <svg
           ref={svgRef}
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
-          className={cn('w-full h-full', !readOnly && 'cursor-crosshair')}
+          className={cn('relative z-10 w-full h-full', !readOnly && 'cursor-crosshair')}
           onClick={handleCanvasClick}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
@@ -193,7 +268,7 @@ export const PolygonEditorCanvas: React.FC<PolygonEditorCanvasProps> = ({
               <path
                 d="M 100 0 L 0 0 0 56.25"
                 fill="none"
-                stroke="#131b26"
+                stroke={snapshotDataUrl ? 'rgba(148, 163, 184, 0.22)' : '#131b26'}
                 strokeWidth="1"
               />
             </pattern>

@@ -30,13 +30,13 @@ def main():
     print("      YOLO11s RAM USAGE & COMPUTE BENCHMARK TOOL")
     print("=" * 65)
 
-    if not MODEL_PATH.exists():
+    if not MODEL_PATH.exists():               
         raise FileNotFoundError(f"Model file not found at: {MODEL_PATH}")
 
     # 1. HARDWARE ENVIRONMENT
     print("\n[1] HARDWARE & RUNTIME ENVIRONMENT:")
     print(f"  * Python Version     : {sys.version.split()[0]}")
-    print(f"  * PyTorch Version    : {torch.__version__}")
+    print(f"  * PyTorch Version    : {torch.__version__}")     
     print(f"  * CUDA Available     : {torch.cuda.is_available()}")
 
     total_sys_ram_gb = psutil.virtual_memory().total / (1024 ** 3)

@@ -17,6 +17,7 @@ import uvicorn
 
 from ai_engine.stream.stream_manager import CameraStreamManager
 from ai_engine.stream.camera_config import CameraStatus
+from ai_engine.utils.security import sanitize_stream_uri
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ def create_edge_frame_app(
     camera_stop_handler: Any = None,
     face_pipeline: Any = None,
     face_pipeline_getter: Any = None,
+    telemetry_handler: Any = None,
 ) -> FastAPI:
     """Factory to create the internal loopback frame bridge ASGI application."""
     app = FastAPI(
@@ -50,13 +52,33 @@ def create_edge_frame_app(
         """Return live health metrics and viewer telemetry for all camera streams."""
         with viewer_lock:
             viewers_snapshot = dict(active_viewers)
-        return {
+        payload: dict[str, Any] = {
             "status": "healthy",
             "camera_count": stream_manager.camera_count,
             "online_count": stream_manager.online_count,
             "active_viewers": viewers_snapshot,
             "cameras": stream_manager.get_all_health_dicts(),
         }
+        if telemetry_handler:
+            try:
+                extra = telemetry_handler() or {}
+                if isinstance(extra, dict):
+                    for key in (
+                        "service_status",
+                        "uptime_seconds",
+                        "started_at",
+                        "last_sync_at",
+                        "last_sync_error",
+                        "hardware",
+                        "pipeline",
+                        "telemetry_dispatcher",
+                        "workstations",
+                    ):
+                        if key in extra:
+                            payload[key] = extra[key]
+            except Exception as exc:
+                logger.warning("Telemetry handler error during /internal/health: %s", exc)
+        return payload
 
     @app.get("/internal/cameras/{camera_id}/snapshot")
     def get_snapshot(
@@ -245,14 +267,124 @@ def create_edge_frame_app(
             auto_start_enabled=payload.get("auto_start_enabled"),
         )
 
+    @app.post("/internal/cameras/test-connection")
+    def test_camera_connection(payload: dict[str, Any] = Body(default={})):
+        """
+        Probe a webcam index, RTSP/ONVIF stream URL, or video file with OpenCV
+        without registering a permanent worker or logging credentials.
+        """
+        raw_uri = payload.get("stream_uri")
+        webcam_idx = payload.get("webcam_index")
+        camera_type = str(payload.get("camera_type") or "rtsp").lower()
+
+        target: int | str | None = None
+        if camera_type == "webcam" or webcam_idx is not None:
+            try:
+                idx = int(webcam_idx if webcam_idx is not None else (raw_uri or 0))
+                if idx < 0:
+                    return {
+                        "connected": False,
+                        "status": "invalid",
+                        "message": "Webcam device index must be 0 or greater.",
+                        "safe_uri": str(idx),
+                        "resolution": None,
+                    }
+                target = idx
+                safe_uri = f"webcam://{idx}"
+            except (TypeError, ValueError):
+                return {
+                    "connected": False,
+                    "status": "invalid",
+                    "message": "Invalid webcam device index.",
+                    "safe_uri": "webcam://invalid",
+                    "resolution": None,
+                }
+        elif isinstance(raw_uri, str) and raw_uri.strip():
+            target = raw_uri.strip()
+            safe_uri = sanitize_stream_uri(target)
+        else:
+            return {
+                "connected": False,
+                "status": "invalid",
+                "message": "Stream URL or webcam index is required to test connection.",
+                "safe_uri": None,
+                "resolution": None,
+            }
+
+        cap = None
+        try:
+            cap = cv2.VideoCapture(target)
+            if hasattr(cap, "set"):
+                try:
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+                for prop_name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+                    prop = getattr(cv2, prop_name, None)
+                    if prop is not None:
+                        try:
+                            cap.set(prop, 3000)
+                        except Exception:
+                            pass
+
+            if not cap.isOpened():
+                return {
+                    "connected": False,
+                    "status": "offline",
+                    "message": f"Unable to open video source ({safe_uri}). Verify device power, URL/path, and credentials.",
+                    "safe_uri": safe_uri,
+                    "resolution": None,
+                }
+
+            ret, frame = cap.read()
+            if not ret or frame is None or frame.size == 0:
+                return {
+                    "connected": False,
+                    "status": "offline",
+                    "message": f"Stream opened ({safe_uri}) but failed to decode an initial video frame.",
+                    "safe_uri": safe_uri,
+                    "resolution": None,
+                }
+
+            h, w = frame.shape[:2]
+            return {
+                "connected": True,
+                "status": "online",
+                "message": f"Connection verified ({w}x{h} frame decoded).",
+                "safe_uri": safe_uri,
+                "resolution": f"{w}x{h}",
+            }
+        except Exception as e:
+            return {
+                "connected": False,
+                "status": "error",
+                "message": f"Connection test failed: {sanitize_stream_uri(str(e))}",
+                "safe_uri": safe_uri,
+                "resolution": None,
+            }
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
     @app.post("/internal/cameras/{camera_id}/start")
     def start_camera(camera_id: int, payload: dict[str, Any] = Body(default={})):
         """Start capture for a registered camera worker."""
+        runtime_uri = payload.get("stream_uri")
         if camera_start_handler:
-            res = camera_start_handler(
-                camera_id,
-                grant_consent=bool(payload.get("grant_consent", False)),
-            )
+            try:
+                res = camera_start_handler(
+                    camera_id,
+                    grant_consent=bool(payload.get("grant_consent", False)),
+                    stream_uri=runtime_uri,
+                )
+            except TypeError:
+                res = camera_start_handler(
+                    camera_id,
+                    grant_consent=bool(payload.get("grant_consent", False)),
+                )
             if res.get("status") == "not_found":
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("detail"))
             if res.get("status") == "consent_required":
@@ -375,6 +507,7 @@ class EdgeFrameServer:
         camera_stop_handler: Any = None,
         face_pipeline: Any = None,
         face_pipeline_getter: Any = None,
+        telemetry_handler: Any = None,
     ):
         self.host = host
         self.port = port
@@ -389,6 +522,7 @@ class EdgeFrameServer:
             camera_stop_handler=camera_stop_handler,
             face_pipeline=face_pipeline,
             face_pipeline_getter=face_pipeline_getter,
+            telemetry_handler=telemetry_handler,
         )
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None

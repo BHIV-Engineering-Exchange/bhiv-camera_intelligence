@@ -1,13 +1,6 @@
 import React from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  CalendarCheck,
-  BarChart3,
-  ShieldAlert,
-  Cpu,
-  Settings,
-} from 'lucide-react'
 
 import { AuthProvider } from '@/context/AuthContext'
 import ProtectedRoute from '@/components/auth/ProtectedRoute'
@@ -21,7 +14,9 @@ import Workstations from '@/pages/Workstations'
 import { Employees } from '@/pages/Employees'
 import { FaceEnrollment } from '@/pages/FaceEnrollment'
 import LiveMonitoring from '@/pages/LiveMonitoring'
-import PlaceholderPage from '@/pages/PlaceholderPage'
+import { EventsAlerts } from '@/pages/EventsAlerts'
+import { AIEngine } from '@/pages/AIEngine'
+import { Settings } from '@/pages/Settings'
 
 // Create TanStack Query client
 const queryClient = new QueryClient({
@@ -53,61 +48,9 @@ export const App: React.FC = () => {
                 <Route path="/enrollment" element={<FaceEnrollment />} />
                 <Route path="/locations" element={<Locations />} />
                 <Route path="/workstations" element={<Workstations />} />
-                <Route
-                  path="/attendance"
-                  element={
-                    <PlaceholderPage
-                      title="Attendance & Presence Sessions"
-                      subtitle="Review verified facility entry/exit logs, presence sessions, and automated work shift records."
-                      icon={CalendarCheck}
-                      badge="OPERATIONS"
-                    />
-                  }
-                />
-                <Route
-                  path="/analytics"
-                  element={
-                    <PlaceholderPage
-                      title="Business Intelligence & Analytics"
-                      subtitle="Analyze occupancy density, foot traffic trends, workstation utilization, and department activity."
-                      icon={BarChart3}
-                      badge="INTELLIGENCE"
-                    />
-                  }
-                />
-                <Route
-                  path="/events"
-                  element={
-                    <PlaceholderPage
-                      title="Security Events & Critical Alerts"
-                      subtitle="Audit trail of detection events, anomaly triggers, intruder alerts, and triage resolution notes."
-                      icon={ShieldAlert}
-                      badge="SECURITY"
-                    />
-                  }
-                />
-                <Route
-                  path="/ai-engine"
-                  element={
-                    <PlaceholderPage
-                      title="AI Engine & Edge Runtime Telemetry"
-                      subtitle="Inspect YOLO11s detection rates, GPU CUDA memory allocation, and SQLite WAL queue backlog."
-                      icon={Cpu}
-                      badge="EDGE RUNTIME"
-                    />
-                  }
-                />
-                <Route
-                  path="/settings"
-                  element={
-                    <PlaceholderPage
-                      title="System Configuration & RBAC"
-                      subtitle="Manage JWT settings, API tokens, user permissions, audit policies, and integration webhooks."
-                      icon={Settings}
-                      badge="ADMINISTRATION"
-                    />
-                  }
-                />
+                <Route path="/events" element={<EventsAlerts />} />
+                <Route path="/ai-engine" element={<AIEngine />} />
+                <Route path="/settings" element={<Settings />} />
               </Route>
             </Route>
 

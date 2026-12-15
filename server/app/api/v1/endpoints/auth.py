@@ -1,11 +1,19 @@
 from typing import Annotated
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.models.user import User
 from app.models.location import Location
-from app.schemas.auth import LoginRequest, TokenResponse, UserResponse, LogoutResponse
+from app.core.security import verify_password, get_password_hash
+from app.schemas.auth import (
+    LoginRequest,
+    TokenResponse,
+    UserResponse,
+    LogoutResponse,
+    ChangePasswordRequest,
+    ChangePasswordResponse,
+)
 from app.services.auth import authenticate_user, create_user_token_response
 from app.api.deps import (
     get_current_user,
@@ -65,6 +73,36 @@ def logout(
 ) -> LogoutResponse:
     """Stateless logout confirmation."""
     return LogoutResponse()
+
+
+@router.post(
+    "/change-password",
+    response_model=ChangePasswordResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Change Current User Password",
+    description="Update password for the currently authenticated user after verifying current password.",
+)
+def change_password(
+    payload: ChangePasswordRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ChangePasswordResponse:
+    """Rotate authenticated user's Argon2 password hash securely."""
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+
+    if verify_password(payload.new_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must differ from current password.",
+        )
+
+    current_user.password_hash = get_password_hash(payload.new_password)
+    db.commit()
+    return ChangePasswordResponse()
 
 
 # -----------------------------------------------------------------------------

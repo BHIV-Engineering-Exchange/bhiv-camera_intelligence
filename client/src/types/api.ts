@@ -108,6 +108,8 @@ export interface Camera {
   camera_code: string
   name: string
   location_id: number
+  dvr_device_id?: number | null
+  channel_number?: number | null
   camera_role: CameraRole
   stream_type: StreamType
   stream_secret_ref?: string | null
@@ -197,6 +199,111 @@ export interface CameraControlResponse {
   camera_id: number
   camera_code?: string | null
   detail?: string | null
+  connection_status?: string | null
+  last_error?: string | null
+  edge_online?: boolean | null
+}
+
+export type QuickCameraType = 'rtsp' | 'webcam' | 'onvif' | 'dvr' | 'file'
+
+export interface CameraTestConnectionPayload {
+  camera_type: QuickCameraType
+  stream_url?: string | null
+  webcam_index?: number | null
+  stream_secret_ref?: string | null
+  username?: string | null
+  password?: string | null
+  dvr_device_id?: number | null
+  channel_number?: number | null
+  stream_variant?: 'mainstream' | 'substream'
+}
+
+export interface CameraTestConnectionResponse {
+  connected: boolean
+  edge_online: boolean
+  status: string
+  message: string
+  safe_target?: string | null
+  resolution?: string | null
+}
+
+export type DVRVendorProfile =
+  | 'hikvision'
+  | 'dahua'
+  | 'uniview'
+  | 'hanwha'
+  | 'custom_rtsp'
+  | 'onvif'
+
+export interface DVRDevice {
+  id: number
+  location_id: number
+  device_code: string
+  name: string
+  vendor_profile: DVRVendorProfile
+  host: string
+  rtsp_port: number
+  http_port?: number | null
+  rtsp_path_template?: string | null
+  channel_count: number
+  substream_enabled: boolean
+  is_active: boolean
+  created_at: string
+  updated_at: string
+  location_name?: string | null
+  camera_count: number
+}
+
+export interface DVRDeviceCreatePayload {
+  name: string
+  device_code: string
+  location_id: number
+  vendor_profile: DVRVendorProfile
+  host: string
+  rtsp_port?: number
+  http_port?: number | null
+  credential_secret_ref?: string | null
+  rtsp_path_template?: string | null
+  channel_count: number
+  substream_enabled?: boolean
+  is_active?: boolean
+}
+
+export interface DVRChannelCreatePayload {
+  channel_number: number
+  name: string
+  camera_code?: string | null
+  location_id?: number | null
+  camera_role?: CameraRole
+  stream_type?: StreamType
+  stream_secret_ref?: string | null
+  connection_status?: ConnectionStatus
+  is_active?: boolean
+}
+
+export interface DVRChannelResponse extends Camera {
+  location_name?: string | null
+  dvr_device_code?: string | null
+  dvr_device_name?: string | null
+  workstation_zone_count: number
+  detection_event_count: number
+  alert_count: number
+}
+
+export interface DVRChannelRTSPConfigResponse {
+  dvr_id: number
+  channel_id: number
+  camera_code: string
+  channel_number: number
+  stream_type: string
+  vendor_profile: string
+  host: string
+  rtsp_port: number
+  rtsp_path: string
+  safe_rtsp_url: string
+  substream_available: boolean
+  has_credential_configured: boolean
+  is_active: boolean
 }
 
 export interface WorkstationZone {
@@ -255,39 +362,86 @@ export interface WorkstationZoneQueryParams {
   search?: string
 }
 
+export type DetectionEventType =
+  | 'employee_recognized'
+  | 'unknown_person'
+  | 'workstation_active'
+  | 'workstation_idle'
+  | 'after_hours_employee'
+  | 'after_hours_intrusion'
+  | 'guest_entry'
+  | 'guest_exit'
+
 export interface DetectionEvent {
   id: number
   camera_id: number
   location_id: number
-  event_type:
-    | 'employee_recognized'
-    | 'unknown_person'
-    | 'workstation_active'
-    | 'workstation_idle'
-    | 'after_hours_employee'
-    | 'after_hours_intrusion'
-    | 'guest_entry'
-    | 'guest_exit'
+  event_type: DetectionEventType
   occurred_at: string
   confidence?: number | null
   employee_id?: number | null
   workstation_zone_id?: number | null
+  presence_session_id?: number | null
+  guest_visit_id?: number | null
   tracker_id?: string | null
+  snapshot_ref?: string | null
   metadata_json?: Record<string, any> | null
   created_at?: string
 }
+
+export interface DetectionEventDetail extends DetectionEvent {
+  location_name?: string | null
+  camera_name?: string | null
+  camera_code?: string | null
+  employee_name?: string | null
+  employee_code?: string | null
+  zone_name?: string | null
+  alert_ids: number[]
+}
+
+export type AlertType =
+  | 'employee_inactivity'
+  | 'after_hours_intrusion'
+  | 'after_hours_employee'
+  | 'unknown_guest'
+  | 'camera_offline'
+
+export type AlertSeverity = 'low' | 'medium' | 'high' | 'critical'
+export type AlertStatus = 'open' | 'acknowledged' | 'resolved' | 'false_positive'
 
 export interface Alert {
   id: number
   location_id: number
   camera_id?: number | null
-  alert_type: string
-  severity: 'info' | 'low' | 'medium' | 'high' | 'critical'
-  status: 'open' | 'acknowledged' | 'resolved' | 'false_positive'
+  alert_type: AlertType | string
+  severity: AlertSeverity | 'info'
+  status: AlertStatus
   title: string
   description?: string | null
+  employee_id?: number | null
+  workstation_zone_id?: number | null
+  presence_session_id?: number | null
+  guest_visit_id?: number | null
+  detection_event_id?: number | null
+  triggered_at?: string
+  acknowledged_by_user_id?: number | null
+  acknowledged_at?: string | null
+  resolved_by_user_id?: number | null
+  resolved_at?: string | null
+  resolution_notes?: string | null
   created_at: string
   updated_at?: string
+}
+
+export interface AlertDetail extends Alert {
+  location_name?: string | null
+  camera_name?: string | null
+  camera_code?: string | null
+  employee_name?: string | null
+  employee_code?: string | null
+  zone_name?: string | null
+  acknowledged_by_user_email?: string | null
+  resolved_by_user_email?: string | null
 }
 
 export type EnrollmentStatus = 'pending' | 'enrolled' | 'needs_re_enroll' | 'revoked'
@@ -401,4 +555,125 @@ export interface HealthCheckResponse {
   application: string
   environment: string
   version: string
+}
+
+export interface DatabaseSummaryTelemetry {
+  database_healthy: boolean
+  locations_total: number
+  active_locations: number
+  cameras_total: number
+  cameras_active: number
+  cameras_online_db: number
+  zones_total: number
+  zones_active: number
+  enrolled_templates_active: number
+  events_last_24h: number
+  open_alerts: number
+}
+
+export interface EdgeHardwareTelemetry {
+  cuda_available: boolean
+  cuda_enabled: boolean
+  device_name: string
+  vram_allocated_mb?: number | null
+  vram_reserved_mb?: number | null
+  vram_total_mb?: number | null
+  sampling_fps?: number | null
+  models: Record<string, boolean>
+}
+
+export interface EdgePipelineTelemetry {
+  total_frames_processed: number
+  total_persons_detected: number
+  total_events_generated: number
+  avg_inference_latency_ms: number
+  enrolled_templates: number
+}
+
+export interface EdgeDispatcherTelemetry {
+  queue_size: number
+  total_enqueued: number
+  total_dispatched: number
+  total_retried: number
+  total_dropped: number
+  consecutive_failures: number
+  is_connected: boolean
+  queue_db_name?: string | null
+}
+
+export interface EdgeCameraRuntimeHealth {
+  camera_id: number
+  camera_code?: string
+  name?: string
+  status: string
+  fps_captured?: number
+  fps_sampled?: number
+  total_frames_captured?: number
+  total_reconnects?: number
+  last_error?: string | null
+  last_frame_age_seconds?: number | null
+}
+
+export interface EdgeWorkstationRuntimeSummary {
+  zone_id: number
+  zone_code?: string
+  name?: string
+  camera_id?: number
+  state?: string
+  occupied?: boolean
+  occupant_employee_id?: number | null
+  idle_seconds?: number
+}
+
+export interface EdgeTelemetryPayload {
+  status: string
+  service_status?: string | null
+  uptime_seconds?: number | null
+  started_at?: number | null
+  last_sync_at?: number | null
+  last_sync_error?: string | null
+  camera_count: number
+  online_count: number
+  active_viewers: Record<string, number>
+  hardware?: EdgeHardwareTelemetry | null
+  pipeline?: EdgePipelineTelemetry | null
+  telemetry_dispatcher?: EdgeDispatcherTelemetry | null
+  cameras: EdgeCameraRuntimeHealth[]
+  workstations: EdgeWorkstationRuntimeSummary[]
+  error?: string | null
+}
+
+export interface AIEngineStatusResponse {
+  checked_at: string
+  edge_online: boolean
+  edge_telemetry: EdgeTelemetryPayload
+  database_summary: DatabaseSummaryTelemetry
+}
+
+export interface EdgeSyncResponse {
+  status: string
+  message: string
+  cameras_synced?: number | null
+  zones_synced?: number | null
+  templates_synced?: number | null
+  details?: Record<string, any>
+}
+
+export interface SystemInfoResponse {
+  app_name: string
+  app_version: string
+  app_env: string
+  api_v1_prefix: string
+  database_healthy: boolean
+  edge_frame_server_endpoint: string
+  jwt_algorithm: string
+  access_token_expire_minutes: number
+  max_stream_viewers_per_camera: number
+  cors_origins_count: number
+  authorized_locations: Array<{
+    id: number
+    name: string
+    timezone: string
+    is_active: boolean
+  }>
 }

@@ -4,15 +4,19 @@ Facilitates secure communication between FastAPI backend and Edge Frame Access B
 Proxies JPEG snapshots and MJPEG streaming chunks without opening duplicate RTSP connections.
 """
 
+import asyncio
 import json
 import logging
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncIterator, Any
+from urllib.parse import urlparse
 import httpx
 from fastapi import HTTPException, status
 
 from app.core.config import settings
+from app.services.rtsp_resolver import sanitize_rtsp_url
 
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -250,14 +254,39 @@ class EdgeBridgeService:
             auto_start_enabled=auto_start_enabled,
         )
 
-    async def start_camera(self, camera_id: int, grant_consent: bool = False) -> dict[str, Any]:
-        """Request Edge Ingestion Service to start capture for a specific camera."""
+    async def start_camera(
+        self,
+        camera_id: int,
+        grant_consent: bool = False,
+        stream_uri: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Request Edge Ingestion Service to start capture for a specific camera.
+        Automatically triggers configuration sync if the camera was just created and not yet loaded by Edge,
+        then checks live health briefly to report real stream status.
+        """
         url = f"{self.base_url}/internal/cameras/{camera_id}/start"
+        payload: dict[str, Any] = {"grant_consent": grant_consent}
+        if stream_uri and stream_uri.strip():
+            payload["stream_uri"] = stream_uri.strip()
+
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(url, json={"grant_consent": grant_consent})
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 404:
+                    # Newly registered camera: sync Edge config once and retry
+                    await self.trigger_sync()
+                    resp = await client.post(url, json=payload)
+
                 if resp.status_code == 200:
-                    return resp.json()
+                    res_data = resp.json()
+                    res_data["edge_online"] = True
+                    health_state = await self._poll_camera_health(client, camera_id)
+                    if health_state:
+                        res_data["connection_status"] = health_state.get("status")
+                        res_data["last_error"] = health_state.get("last_error")
+                    return res_data
+
                 detail = resp.json().get("detail", f"Edge start failed ({resp.status_code})")
                 raise HTTPException(status_code=resp.status_code, detail=detail)
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -265,6 +294,122 @@ class EdgeBridgeService:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Edge Ingestion Service is offline. Start it with .\\run.ps1 edge.",
             )
+
+    async def _poll_camera_health(
+        self,
+        client: httpx.AsyncClient,
+        camera_id: int,
+        attempts: int = 4,
+        interval_seconds: float = 0.45,
+    ) -> dict[str, Any] | None:
+        """Briefly inspect Edge health for a camera right after start to obtain genuine stream status."""
+        health_url = f"{self.base_url}/internal/health"
+        latest: dict[str, Any] | None = None
+        for idx in range(attempts):
+            if idx > 0:
+                await asyncio.sleep(interval_seconds)
+            try:
+                resp = await client.get(health_url)
+                if resp.status_code != 200:
+                    continue
+                for cam in resp.json().get("cameras", []):
+                    if cam.get("camera_id") == camera_id:
+                        latest = cam
+                        if cam.get("status") in ("online", "offline", "error", "degraded"):
+                            return cam
+                        break
+            except Exception:
+                break
+        return latest
+
+    async def test_connection(
+        self,
+        camera_type: str,
+        stream_uri: str | None = None,
+        webcam_index: int | None = None,
+    ) -> dict[str, Any]:
+        """
+        Test camera stream connectivity through the Edge Frame Server without storing secrets.
+        Falls back to a TCP reachability diagnostic (never faking stream success) when Edge is offline.
+        """
+        url = f"{self.base_url}/internal/cameras/test-connection"
+        safe_target = (
+            f"webcam://{webcam_index}"
+            if camera_type == "webcam" and webcam_index is not None
+            else sanitize_rtsp_url(stream_uri) if stream_uri else None
+        )
+        payload: dict[str, Any] = {
+            "camera_type": camera_type,
+            "stream_uri": stream_uri,
+            "webcam_index": webcam_index,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=max(self.timeout, 6.0)) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return {
+                        "connected": bool(data.get("connected", False)),
+                        "edge_online": True,
+                        "status": str(data.get("status") or "offline"),
+                        "message": str(data.get("message") or "Connection test finished."),
+                        "safe_target": data.get("safe_uri") or safe_target,
+                        "resolution": data.get("resolution"),
+                    }
+                return {
+                    "connected": False,
+                    "edge_online": True,
+                    "status": "error",
+                    "message": f"Edge connection probe returned HTTP {resp.status_code}.",
+                    "safe_target": safe_target,
+                    "resolution": None,
+                }
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # Honest fallback when Edge is offline: test TCP socket reachability only for network hosts
+            if stream_uri and "://" in stream_uri:
+                parsed = urlparse(stream_uri)
+                if parsed.hostname:
+                    port = parsed.port or (80 if parsed.scheme in ("http", "onvif") else 554)
+                    reachable = self._probe_tcp_port(parsed.hostname, port)
+                    tcp_note = (
+                        f"TCP host {parsed.hostname}:{port} is reachable, but Edge Ingestion Service (127.0.0.1:8001) is offline so video decode cannot run."
+                        if reachable
+                        else f"Edge Ingestion Service (127.0.0.1:8001) is offline and TCP host {parsed.hostname}:{port} is unreachable."
+                    )
+                    return {
+                        "connected": False,
+                        "edge_online": False,
+                        "status": "edge_offline",
+                        "message": tcp_note,
+                        "safe_target": safe_target,
+                        "resolution": None,
+                    }
+            return {
+                "connected": False,
+                "edge_online": False,
+                "status": "edge_offline",
+                "message": "Edge Ingestion Service is offline (127.0.0.1:8001). Start it with .\\run.ps1 edge to probe camera feeds.",
+                "safe_target": safe_target,
+                "resolution": None,
+            }
+        except httpx.TimeoutException:
+            return {
+                "connected": False,
+                "edge_online": True,
+                "status": "offline",
+                "message": f"Timed out probing video stream ({safe_target or camera_type}).",
+                "safe_target": safe_target,
+                "resolution": None,
+            }
+
+    @staticmethod
+    def _probe_tcp_port(host: str, port: int, timeout: float = 2.0) -> bool:
+        """Check TCP reachability for network streams when Edge is offline."""
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
 
     async def stop_camera(self, camera_id: int) -> dict[str, Any]:
         """Request Edge Ingestion Service to immediately stop capture and release VideoCapture."""

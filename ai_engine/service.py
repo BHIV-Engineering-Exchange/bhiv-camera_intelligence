@@ -30,6 +30,8 @@ from ai_engine.config import (
     EngineConfig,
     DEFAULT_BACKEND_URL,
     DEFAULT_CAMERA_DISCONNECT_GRACE_PERIOD_SECONDS,
+    _check_cuda_available,
+    _get_cuda_device_name,
 )
 from ai_engine.utils.security import sanitize_stream_uri
 
@@ -108,6 +110,8 @@ class EdgeIngestionService:
         # Disconnection grace period management
         self._disconnect_timers: dict[int, threading.Timer] = {}
         self._disconnect_lock = threading.Lock()
+        # Transient in-memory stream URI overrides (never persisted to disk or DB)
+        self._runtime_stream_overrides: dict[int, str] = {}
 
         # Frame Bridge & Heartbeat Subsystems
         self.frame_server = frame_server or (
@@ -122,6 +126,7 @@ class EdgeIngestionService:
                 camera_stop_handler=self.stop_camera_stream,
                 face_pipeline=self.face_pipeline,
                 face_pipeline_getter=lambda: self.face_pipeline,
+                telemetry_handler=self.get_health,
             )
             if enable_frame_server
             else None
@@ -271,6 +276,7 @@ class EdgeIngestionService:
         self,
         camera_id: int,
         grant_consent: bool = False,
+        stream_uri: str | None = None,
     ) -> dict[str, Any]:
         """Start capture for a single camera, enforcing consent for webcam sources."""
         with self.stream_manager._lock:
@@ -280,6 +286,14 @@ class EdgeIngestionService:
                 "status": "not_found",
                 "detail": f"Camera ID {camera_id} is not registered in Edge Ingestion Service.",
             }
+
+        if isinstance(stream_uri, str) and stream_uri.strip():
+            clean_uri = stream_uri.strip()
+            self._runtime_stream_overrides[camera_id] = clean_uri
+            if worker.config.stream_uri != clean_uri:
+                if worker.is_running:
+                    self.stream_manager.stop_camera(camera_id, reason="Updating stream URI")
+                worker.config.stream_uri = clean_uri
 
         if worker.config.stream_type == "webcam":
             prefs = self.webcam_prefs.load()
@@ -336,8 +350,29 @@ class EdgeIngestionService:
             cameras_added = 0
             prefs = self.webcam_prefs.load()
             for cam in cameras:
+                if cam.camera_id in self._runtime_stream_overrides:
+                    cam.stream_uri = self._runtime_stream_overrides[cam.camera_id]
                 # If camera is already registered, update or retain
                 added = self.stream_manager.add_camera(cam)
+                if not added:
+                    with self.stream_manager._lock:
+                        existing_worker = self.stream_manager._workers.get(cam.camera_id)
+                    if existing_worker is not None:
+                        existing_worker.config.camera_code = cam.camera_code
+                        existing_worker.config.name = cam.name
+                        existing_worker.config.is_active = cam.is_active
+                        if (
+                            cam.stream_uri
+                            and existing_worker.config.stream_uri != cam.stream_uri
+                        ):
+                            was_running = existing_worker.is_running
+                            if was_running:
+                                self.stream_manager.stop_camera(
+                                    cam.camera_id, reason="Camera stream configuration updated"
+                                )
+                            existing_worker.config.stream_uri = cam.stream_uri
+                            if was_running and self.should_auto_start_camera(cam):
+                                self.stream_manager.start_camera(cam.camera_id)
                 if added:
                     cameras_added += 1
                     if cam.stream_type == "webcam" and not self.should_auto_start_camera(cam):
@@ -636,6 +671,42 @@ class EdgeIngestionService:
             self.zone_manager.get_all_occupancy_summaries() if self.zone_manager else []
         )
 
+        # Hardware & Model Readiness
+        cuda_available = _check_cuda_available()
+        vram_allocated_mb: float | None = None
+        vram_reserved_mb: float | None = None
+        vram_total_mb: float | None = None
+        if cuda_available:
+            try:
+                import torch
+
+                props = torch.cuda.get_device_properties(0)
+                vram_total_mb = round(props.total_memory / (1024 * 1024), 1)
+                vram_allocated_mb = round(torch.cuda.memory_allocated(0) / (1024 * 1024), 1)
+                vram_reserved_mb = round(torch.cuda.memory_reserved(0) / (1024 * 1024), 1)
+            except Exception:
+                pass
+
+        hardware_telemetry = {
+            "cuda_available": cuda_available,
+            "cuda_enabled": bool(self.config.use_cuda),
+            "device_name": _get_cuda_device_name(),
+            "vram_allocated_mb": vram_allocated_mb,
+            "vram_reserved_mb": vram_reserved_mb,
+            "vram_total_mb": vram_total_mb,
+            "sampling_fps": float(self.config.sampling_fps),
+            "models": {
+                "yolo_loaded": self.detector is not None,
+                "face_recognition_enabled": bool(self.enable_face_recognition),
+                "face_loaded": bool(
+                    self.face_pipeline is not None
+                    and getattr(self.face_pipeline, "retinaface_model", None) is not None
+                    and getattr(self.face_pipeline, "auraface_session", None) is not None
+                ),
+                "reid_loaded": self.reid_pipeline is not None,
+            },
+        }
+
         return {
             "service_status": service_status,
             "uptime_seconds": round(uptime, 1),
@@ -645,6 +716,7 @@ class EdgeIngestionService:
             "cameras_total": self.stream_manager.camera_count,
             "cameras_online": self.stream_manager.online_count,
             "cameras": cameras_health,
+            "hardware": hardware_telemetry,
             "pipeline": pipeline_metrics,
             "telemetry_dispatcher": dispatcher_metrics,
             "workstations": workstation_summaries,
