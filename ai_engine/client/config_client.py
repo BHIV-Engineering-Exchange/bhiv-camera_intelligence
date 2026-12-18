@@ -49,6 +49,7 @@ class BackendConfigClient:
         self.credential_resolver = credential_resolver
         self._dvr_cache: dict[int, dict[str, Any]] = {}
         self._last_employee_names: dict[str, str] = {}
+        self.last_http_error: str | None = None
 
     @property
     def last_employee_names(self) -> dict[str, str]:
@@ -66,6 +67,9 @@ class BackendConfigClient:
         login_password = password or self.password
 
         if not login_email or not login_password:
+            self.last_http_error = (
+                "Edge backend credentials missing (set EDGE_SERVICE_EMAIL and EDGE_SERVICE_PASSWORD)."
+            )
             logger.debug("No credentials provided for backend login.")
             return False
 
@@ -89,12 +93,18 @@ class BackendConfigClient:
             if resp.status_code == 200:
                 data = resp.json()
                 self.auth_token = data.get("access_token")
+                self.last_http_error = None
                 logger.info("Successfully authenticated edge client as '%s'.", login_email)
                 return True
             else:
+                self.last_http_error = (
+                    f"Backend login failed for '{login_email}' (HTTP {resp.status_code}). "
+                    "Verify EDGE_SERVICE_EMAIL and EDGE_SERVICE_PASSWORD."
+                )
                 logger.warning("Backend authentication failed (HTTP %d): %s", resp.status_code, resp.text)
                 return False
         except Exception as e:
+            self.last_http_error = f"Failed to reach backend auth endpoint {url}: {e}"
             logger.error("Failed to connect to auth endpoint %s: %s", url, e)
             return False
 
@@ -122,11 +132,18 @@ class BackendConfigClient:
                     resp = requests.get(url, headers=self._get_headers(), params=params, timeout=self.timeout)
 
             if resp.status_code == 200:
+                self.last_http_error = None
                 return resp.json()
             else:
+                if not self.last_http_error:
+                    self.last_http_error = (
+                        f"GET {path} failed with HTTP {resp.status_code}. "
+                        "Check Edge backend credentials (EDGE_SERVICE_EMAIL / EDGE_SERVICE_PASSWORD)."
+                    )
                 logger.warning("GET %s returned HTTP %d: %s", path, resp.status_code, resp.text)
                 return None
         except Exception as e:
+            self.last_http_error = f"Network error during GET {path}: {e}"
             logger.error("Network error during GET %s: %s", path, e)
             return None
 

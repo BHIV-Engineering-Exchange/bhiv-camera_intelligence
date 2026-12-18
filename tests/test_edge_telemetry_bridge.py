@@ -71,6 +71,46 @@ class TestEdgeTelemetryBridge(unittest.TestCase):
         self.assertIn("device_name", health["hardware"])
         self.assertIn("models", health["hardware"])
 
+    def test_03_sync_propagates_auth_error_to_last_sync_error(self):
+        service = EdgeIngestionService(
+            enable_frame_server=False,
+            enable_heartbeat=False,
+        )
+        # Simulate BackendConfigClient failing with 401/missing creds
+        service.config_client.email = None
+        service.config_client.password = None
+        service.config_client.auth_token = None
+        res = service.sync_configuration()
+        self.assertEqual(res["cameras_synced"], 0)
+        self.assertTrue(service.last_sync_error)
+        self.assertIn("error", res)
+
+    def test_04_start_camera_wakes_sleeping_reconnect_worker(self):
+        from ai_engine.stream.camera_config import CameraConfig
+
+        stream_manager = CameraStreamManager()
+        cfg = CameraConfig(
+            camera_id=991,
+            camera_code="CAM-RECONNECT-TEST",
+            name="Reconnect Test",
+            stream_uri="rtsp://192.168.1.106:8554",
+            location_id=1,
+            reconnect_interval_seconds=5.0,
+        )
+        stream_manager.add_camera(cfg)
+        worker = stream_manager._workers[991]
+        worker._wake_event.clear()
+
+        # Simulate running worker sleeping in backoff
+        class _AliveStub:
+            def is_alive(self):
+                return True
+
+        worker._thread = _AliveStub()  # type: ignore[assignment]
+        worker._stop_event.clear()
+        self.assertTrue(stream_manager.start_camera(991))
+        self.assertTrue(worker._wake_event.is_set())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -387,7 +387,12 @@ export const CameraTile: React.FC<CameraTileProps> = ({
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
-                    reconnect()
+                    if (onStartCamera) {
+                      onStartCamera(camera.id)
+                      setTimeout(() => reconnect(), 400)
+                    } else {
+                      reconnect()
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-cyan-600 hover:bg-cyan-500 text-white transition-colors"
                 >

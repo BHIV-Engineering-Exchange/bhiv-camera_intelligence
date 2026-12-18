@@ -340,7 +340,9 @@ class EdgeIngestionService:
         """
         logger.info("Synchronizing configuration from backend API...")
         try:
+            self.config_client.last_http_error = None
             cameras, zones = self.config_client.sync_all(location_id=location_id)
+            sync_http_error = self.config_client.last_http_error
             if self.dispatcher and self.config_client.auth_token:
                 self.dispatcher.auth_token = self.config_client.auth_token
             if self.heartbeat_client and self.config_client.auth_token:
@@ -371,7 +373,7 @@ class EdgeIngestionService:
                                     cam.camera_id, reason="Camera stream configuration updated"
                                 )
                             existing_worker.config.stream_uri = cam.stream_uri
-                            if was_running and self.should_auto_start_camera(cam):
+                            if (was_running or self.status == ServiceStatus.RUNNING) and self.should_auto_start_camera(cam):
                                 self.stream_manager.start_camera(cam.camera_id)
                 if added:
                     cameras_added += 1
@@ -415,18 +417,28 @@ class EdgeIngestionService:
                     )
 
             self.last_sync_at = time.time()
-            self.last_sync_error = None
-            logger.info(
-                "Sync complete: %d cameras registered (%d new), %d zones registered, %d face templates active.",
-                len(cameras),
-                cameras_added,
-                zones_registered,
-                templates_synced,
-            )
+            self.last_sync_error = sync_http_error or self.config_client.last_http_error
+            if self.last_sync_error:
+                logger.warning(
+                    "Sync finished with backend API error (%s). Cameras loaded=%d, zones=%d, templates=%d.",
+                    self.last_sync_error,
+                    len(cameras),
+                    zones_registered,
+                    templates_synced,
+                )
+            else:
+                logger.info(
+                    "Sync complete: %d cameras registered (%d new), %d zones registered, %d face templates active.",
+                    len(cameras),
+                    cameras_added,
+                    zones_registered,
+                    templates_synced,
+                )
             return {
                 "cameras_synced": len(cameras),
                 "zones_synced": len(zones),
                 "templates_synced": templates_synced,
+                **({"error": self.last_sync_error} if self.last_sync_error else {}),
             }
 
         except Exception as e:

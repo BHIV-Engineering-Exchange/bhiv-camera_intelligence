@@ -8,10 +8,20 @@ import {
   Check,
   Building2,
   Lock,
+  Wifi,
+  RefreshCw,
+  CheckCircle2,
 } from 'lucide-react'
 import { cameraService } from '@/services/cameraService'
 import { locationService } from '@/services/locationService'
-import type { Camera, CameraDetail, CameraRole, StreamType, ConnectionStatus } from '@/types/api'
+import type {
+  Camera,
+  CameraDetail,
+  CameraRole,
+  StreamType,
+  ConnectionStatus,
+  CameraTestConnectionResponse,
+} from '@/types/api'
 
 interface CameraEditModalProps {
   camera: CameraDetail | Camera | null
@@ -38,6 +48,8 @@ const CameraEditForm: React.FC<CameraEditFormProps> = ({ camera, onClose, onSucc
 
   const [formError, setFormError] = useState<string | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [isTesting, setIsTesting] = useState(false)
+  const [testResult, setTestResult] = useState<CameraTestConnectionResponse | null>(null)
 
   // Fetch available locations
   const { data: locations = [] } = useQuery({
@@ -98,6 +110,19 @@ const CameraEditForm: React.FC<CameraEditFormProps> = ({ camera, onClose, onSucc
         is_active: isActive,
       })
 
+      if (isActive) {
+        try {
+          const isDirectUri = /^(rtsp|http|https|onvif):\/\//i.test(cleanSecretRef)
+          await cameraService.startCamera(
+            camera.id,
+            false,
+            isDirectUri ? cleanSecretRef : undefined
+          )
+        } catch {
+          // Best-effort Edge sync & reconnect; DB update already succeeded
+        }
+      }
+
       onSuccess()
       onClose()
     } catch (err: any) {
@@ -114,8 +139,36 @@ const CameraEditForm: React.FC<CameraEditFormProps> = ({ camera, onClose, onSucc
     }
   }
 
+  const handleTestConnection = async () => {
+    setFormError(null)
+    setTestResult(null)
+    const cleanRef = streamSecretRef.trim()
+    const isDirectUri = /^(rtsp|http|https|onvif):\/\//i.test(cleanRef)
+    const isWebcamIdx = streamType === 'webcam' && /^\d+$/.test(cleanRef || '0')
+
+    if (!isDirectUri && !isWebcamIdx) {
+      setFormError('Enter a direct stream URL (rtsp:// or http://) or webcam index to test live connectivity.')
+      return
+    }
+
+    setIsTesting(true)
+    try {
+      const res = await cameraService.testConnection({
+        camera_type: streamType === 'file' ? 'rtsp' : streamType,
+        stream_url: isDirectUri ? cleanRef : undefined,
+        webcam_index: isWebcamIdx ? Number.parseInt(cleanRef || '0', 10) : undefined,
+      })
+      setTestResult(res)
+    } catch (err: any) {
+      setFormError(err.response?.data?.detail || 'Connection test failed.')
+    } finally {
+      setIsTesting(false)
+    }
+  }
+
   return (
-    <form onSubmit={handleSubmit} className="p-6 space-y-5 text-xs font-mono">
+    <form onSubmit={handleSubmit} className="flex flex-1 flex-col min-h-0 text-xs font-mono">
+      <div className="flex-1 overflow-y-auto p-6 space-y-5">
       {formError && (
         <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-rose-300">
           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
@@ -240,18 +293,52 @@ const CameraEditForm: React.FC<CameraEditFormProps> = ({ camera, onClose, onSucc
         <div className="flex items-center justify-between mb-1">
           <label className="block text-[11px] font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
             <Lock className="h-3 w-3 text-cyan-400" />
-            Stream Secret Reference (Optional)
+            Stream URL or Secret Reference
           </label>
-          <span className="text-[10px] text-slate-500">POINTER / VAULT KEY</span>
+          <span className="text-[10px] text-slate-500">RTSP / HTTP URL OR SECRET KEY</span>
         </div>
-        <input
-          type="text"
-          maxLength={255}
-          placeholder="e.g. SECRET_CAM_LOBBY_RTSP or vault://cameras/lobby"
-          value={streamSecretRef}
-          onChange={(e) => setStreamSecretRef(e.target.value)}
-          className="w-full rounded-md border border-[#243044] bg-[#111722] px-3 py-2 text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 transition-colors"
-        />
+        <div className="flex gap-2">
+          <input
+            type="text"
+            maxLength={255}
+            placeholder="e.g. rtsp://192.168.1.106:8554 or SECRET_CAM_LOBBY_RTSP"
+            value={streamSecretRef}
+            onChange={(e) => {
+              setStreamSecretRef(e.target.value)
+              setTestResult(null)
+            }}
+            className="flex-1 rounded-md border border-[#243044] bg-[#111722] px-3 py-2 text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 transition-colors"
+          />
+          <button
+            type="button"
+            onClick={handleTestConnection}
+            disabled={isTesting}
+            className="flex shrink-0 items-center gap-1.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+          >
+            {isTesting ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Wifi className="h-3.5 w-3.5" />
+            )}
+            <span>Test</span>
+          </button>
+        </div>
+        {testResult && (
+          <div
+            className={`mt-2 flex items-center gap-2 rounded-md border px-3 py-2 text-[11px] ${
+              testResult.connected
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+            }`}
+          >
+            {testResult.connected ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            )}
+            <span>{testResult.message}</span>
+          </div>
+        )}
         <p className="mt-1.5 text-[10px] text-slate-400 flex items-start gap-1">
           <ShieldAlert className="h-3 w-3 text-amber-400 shrink-0 mt-0.5" />
           <span>
@@ -279,8 +366,10 @@ const CameraEditForm: React.FC<CameraEditFormProps> = ({ camera, onClose, onSucc
         </label>
       </div>
 
+      </div>
+
       {/* Footer Actions */}
-      <div className="flex items-center justify-end gap-3 border-t border-[#1b2331] pt-4">
+      <div className="flex shrink-0 items-center justify-end gap-3 border-t border-[#1b2331] bg-[#090d14] px-6 py-4">
         <button
           type="button"
           onClick={onClose}
@@ -320,10 +409,10 @@ export const CameraEditModal: React.FC<CameraEditModalProps> = ({
   if (!isOpen || !camera) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="relative w-full max-w-2xl rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden my-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+      <div className="relative flex flex-col max-h-[90vh] w-full max-w-2xl rounded-xl border border-[#222d3f] bg-[#0c1017] shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#1b2331] px-6 py-4 bg-[#090d14]">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
               <Edit2 className="h-4 w-4" />

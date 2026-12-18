@@ -166,9 +166,7 @@ function Invoke-StartAll {
     $edgeUp = Get-NetTCPConnection -LocalPort 8001 -State Listen -ErrorAction SilentlyContinue
     if (-not $edgeUp -and (Test-Path $AIVenvPy)) {
         Write-Info "Launching AI Edge Ingestion window (http://127.0.0.1:8001)..."
-        $edgeEmail = if ($env:EDGE_SERVICE_EMAIL) { $env:EDGE_SERVICE_EMAIL } else { "admin@cameraintelligence.com" }
-        $edgePass = if ($env:EDGE_SERVICE_PASSWORD) { $env:EDGE_SERVICE_PASSWORD } else { "admin123" }
-        Start-Process powershell -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "Set-Location '$RootDir'; `$env:EDGE_SERVICE_EMAIL='$edgeEmail'; `$env:EDGE_SERVICE_PASSWORD='$edgePass'; .\ai_engine\.venv\Scripts\python.exe start_edge.py"
+        Start-Process powershell -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "Set-Location '$RootDir'; .\ai_engine\.venv\Scripts\python.exe start_edge.py"
     } elseif ($edgeUp) {
         Write-Success "AI Edge Service is already listening on port 8001."
     }
@@ -182,8 +180,6 @@ function Invoke-Edge {
         Write-ErrorMsg "AI Engine Python executable not found at $AIVenvPy"
         exit 1
     }
-    if (-not $env:EDGE_SERVICE_EMAIL) { $env:EDGE_SERVICE_EMAIL = "admin@cameraintelligence.com" }
-    if (-not $env:EDGE_SERVICE_PASSWORD) { $env:EDGE_SERVICE_PASSWORD = "admin123" }
     Write-Info "Frame Access Bridge running at: http://127.0.0.1:8001"
     Write-Info "Press Ctrl+C to stop the Edge service.`n"
     & $AIPy (Join-Path $RootDir "start_edge.py") @ArgsList

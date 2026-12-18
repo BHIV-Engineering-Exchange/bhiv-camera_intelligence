@@ -150,7 +150,7 @@ class TestQuickAddCameraWorkflow(unittest.TestCase):
                 location_id=self.existing_loc.id,
                 camera_role="entry_exit",
                 stream_type="rtsp",
-                stream_secret_ref="rtsp://192.168.1.106:8554",
+                stream_secret_ref="rtsp://192.168.99.106:8554",
                 connection_status="unknown",
                 is_active=True,
             ),
@@ -160,7 +160,7 @@ class TestQuickAddCameraWorkflow(unittest.TestCase):
         self.created_camera_ids.append(cam.id)
         self.assertEqual(cam.location_id, self.existing_loc.id)
         self.assertEqual(cam.stream_type, "rtsp")
-        self.assertEqual(cam.stream_secret_ref, "rtsp://192.168.1.106:8554")
+        self.assertEqual(cam.stream_secret_ref, "rtsp://192.168.99.106:8554")
 
     def test_02_inline_new_location_and_camera_registration(self):
         """Creating a new location inline and binding a camera succeeds in sequence."""
@@ -460,6 +460,39 @@ class TestQuickAddCameraWorkflow(unittest.TestCase):
         # Verify still only 1 camera record with this code
         count = self.db.query(Camera).filter(Camera.camera_code == "CAM-QA-ACTIVATE-01").count()
         self.assertEqual(count, 1)
+
+    def test_09_duplicate_active_stream_or_device_rejected(self):
+        """Registering a second active camera with the same RTSP URL (even with trailing slash) returns 409."""
+        cam1 = create_camera_ep(
+            data=CameraCreate(
+                name="Primary Phone Cam",
+                camera_code="CAM-QA-DEDUP-01",
+                location_id=self.existing_loc.id,
+                camera_role="general",
+                stream_type="rtsp",
+                stream_secret_ref="rtsp://192.168.99.201:8554",
+                is_active=True,
+            ),
+            current_user=self.loc_admin,
+            db=self.db,
+        )
+        self.created_camera_ids.append(cam1.id)
+
+        with self.assertRaises(HTTPException) as ctx:
+            create_camera_ep(
+                data=CameraCreate(
+                    name="Duplicate Phone Cam",
+                    camera_code="CAM-QA-DEDUP-02",
+                    location_id=self.existing_loc.id,
+                    camera_role="general",
+                    stream_type="rtsp",
+                    stream_secret_ref="rtsp://192.168.99.201:8554/",
+                    is_active=True,
+                ),
+                current_user=self.loc_admin,
+                db=self.db,
+            )
+        self.assertEqual(ctx.exception.status_code, status.HTTP_409_CONFLICT)
 
 
 if __name__ == "__main__":

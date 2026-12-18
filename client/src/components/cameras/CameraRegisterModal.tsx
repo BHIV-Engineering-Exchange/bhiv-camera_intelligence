@@ -1111,6 +1111,34 @@ export const CameraRegisterModal: React.FC<CameraRegisterModalProps> = ({
 
             {cameraType === 'rtsp' && (
               <div className="space-y-3 rounded-lg border border-[#1e2633] bg-[#0f141d] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Quick Presets (IP &amp; Android)
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleStreamUrlChange('rtsp://192.168.1.:8554')}
+                      className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-emerald-300 hover:border-emerald-500/40 hover:bg-emerald-500/10 transition-colors"
+                    >
+                      Android RTSP (:8554)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStreamUrlChange('http://192.168.1.:8080/video')}
+                      className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-cyan-300 hover:border-cyan-500/40 hover:bg-cyan-500/10 transition-colors"
+                    >
+                      Android IP Webcam (:8080)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStreamUrlChange('rtsp://192.168.1.:554/stream1')}
+                      className="rounded border border-[#243044] bg-[#111722] px-2 py-1 text-[10px] text-slate-300 hover:border-slate-500/40 hover:bg-slate-700/30 transition-colors"
+                    >
+                      IP Cam (:554)
+                    </button>
+                  </div>
+                </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-300 mb-1">
                     Stream URL <span className="text-rose-400">*</span>
@@ -1122,6 +1150,9 @@ export const CameraRegisterModal: React.FC<CameraRegisterModalProps> = ({
                     onChange={(e) => handleStreamUrlChange(e.target.value)}
                     className="w-full rounded-md border border-[#243044] bg-[#111722] px-3 py-2 font-mono text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                   />
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    For Android IP cameras, keep phone and PC on the same Wi-Fi and enter the exact URL shown in the app.
+                  </p>
                 </div>
 
                 <div className="space-y-2">

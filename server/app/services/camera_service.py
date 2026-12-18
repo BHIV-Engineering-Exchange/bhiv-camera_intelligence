@@ -153,6 +153,48 @@ def format_camera_detail(db: Session, camera: Camera) -> CameraDetailResponse:
     )
 
 
+def _normalize_stream_target(stream_type: str, secret_ref: str | None) -> str | None:
+    """Normalize a stream URL or webcam index for duplicate-device detection."""
+    if not secret_ref:
+        return None
+    clean = secret_ref.strip()
+    if not clean:
+        return None
+    if stream_type in ("rtsp", "onvif") and "://" in clean:
+        return clean.rstrip("/").lower()
+    return clean.lower()
+
+
+def _assert_unique_active_stream_target(
+    db: Session,
+    stream_type: str,
+    stream_secret_ref: str | None,
+    exclude_camera_id: int | None = None,
+) -> None:
+    """Prevent registering/activating the same physical stream URL or webcam index twice."""
+    normalized_target = _normalize_stream_target(stream_type, stream_secret_ref)
+    if not normalized_target:
+        return
+
+    query = db.query(Camera).filter(
+        Camera.is_active.is_(True),
+        Camera.stream_type == stream_type,
+        Camera.stream_secret_ref.isnot(None),
+    )
+    if exclude_camera_id is not None:
+        query = query.filter(Camera.id != exclude_camera_id)
+
+    for other in query.all():
+        if _normalize_stream_target(other.stream_type, other.stream_secret_ref) == normalized_target:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"This stream/device is already active on camera '{other.camera_code}' "
+                    f"({other.name}). Edit or deactivate the existing camera instead of duplicating it."
+                ),
+            )
+
+
 def create_camera(
     db: Session,
     data: CameraCreate,
@@ -197,6 +239,13 @@ def create_camera(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Camera code '{clean_code}' is already assigned to another camera.",
+        )
+
+    if data.is_active:
+        _assert_unique_active_stream_target(
+            db=db,
+            stream_type=data.stream_type,
+            stream_secret_ref=data.stream_secret_ref,
         )
 
     camera = Camera(
@@ -287,6 +336,19 @@ def update_camera(
                 ),
             )
         camera.location_id = data.location_id
+
+    target_active = data.is_active if data.is_active is not None else camera.is_active
+    target_stream_type = data.stream_type if data.stream_type is not None else camera.stream_type
+    target_secret_ref = (
+        data.stream_secret_ref if data.stream_secret_ref is not None else camera.stream_secret_ref
+    )
+    if target_active:
+        _assert_unique_active_stream_target(
+            db=db,
+            stream_type=target_stream_type,
+            stream_secret_ref=target_secret_ref,
+            exclude_camera_id=camera.id,
+        )
 
     if data.name is not None:
         camera.name = data.name.strip()

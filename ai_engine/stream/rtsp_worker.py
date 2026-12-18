@@ -5,6 +5,7 @@ FPS downsampling, timeout detection, and failure isolation.
 """
 
 import logging
+import os
 import threading
 import time
 from typing import Callable, Any
@@ -40,6 +41,7 @@ class RTSPStreamWorker:
         )
 
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._frame_seq = 0
         self._cap: Any | None = None
@@ -53,7 +55,11 @@ class RTSPStreamWorker:
 
     @property
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+            and not self._stop_event.is_set()
+        )
 
     def _set_status(self, new_status: CameraStatus, error_msg: str | None = None):
         """Update status and notify callback if status changed."""
@@ -97,7 +103,9 @@ class RTSPStreamWorker:
                 logger.warning("Camera %s worker is already running.", self.config.camera_code)
                 return
 
-            self._stop_event.clear()
+            run_stop_event = threading.Event()
+            self._stop_event = run_stop_event
+            self._wake_event.clear()
             self.buffer.reopen()
             with self._latest_frame_lock:
                 self._latest_frame = None
@@ -106,17 +114,24 @@ class RTSPStreamWorker:
             self._set_status(CameraStatus.CONNECTING)
             self._thread = threading.Thread(
                 target=self._run_loop,
+                args=(run_stop_event,),
                 name=f"RTSPWorker-{self.config.camera_code}",
                 daemon=True,
             )
             self._thread.start()
             logger.info("Started camera worker for %s (URI: %s)", self.config.camera_code, sanitize_stream_uri(self.config.stream_uri))
 
+    def reconnect_now(self):
+        """Wake a sleeping reconnect backoff wait so the stream retries immediately."""
+        self._wake_event.set()
+
     def stop(self, timeout: float = 3.0, reason: str | None = None):
         """Signal worker to stop, wait for thread termination, and release VideoCapture."""
         with self._state_lock:
             self._stop_event.set()
+            self._wake_event.set()
             thread = self._thread
+            self._thread = None
         if thread and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=timeout)
         self._release_capture()
@@ -136,8 +151,12 @@ class RTSPStreamWorker:
             finally:
                 self._cap = None
 
-    def _open_stream(self) -> bool:
+    def _open_stream(self, run_stop_event: threading.Event | None = None) -> bool:
         """Attempt to open the camera stream."""
+        active_stop = run_stop_event or self._stop_event
+        if active_stop.is_set():
+            return False
+
         self._release_capture()
         self._set_status(CameraStatus.CONNECTING)
         try:
@@ -145,8 +164,21 @@ class RTSPStreamWorker:
             # Support integer webcam indices passed as strings
             if isinstance(uri, str) and uri.isdigit():
                 uri = int(uri)
+            elif isinstance(uri, str) and uri.lower().startswith("rtsp://"):
+                os.environ.setdefault(
+                    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                    "rtsp_transport;tcp|stimeout;5000000",
+                )
 
-            self._cap = self.capture_factory(uri)
+            cap = self.capture_factory(uri)
+            if active_stop.is_set() or self._stop_event is not active_stop:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                return False
+
+            self._cap = cap
 
             # Set RTSP low-latency buffer properties where supported
             if hasattr(self._cap, "set"):
@@ -156,20 +188,24 @@ class RTSPStreamWorker:
                     pass
 
             if not self._cap.isOpened():
-                self._set_status(CameraStatus.OFFLINE, f"Failed to open video source: {sanitize_stream_uri(self.config.stream_uri)}")
+                if not active_stop.is_set() and self._stop_event is active_stop:
+                    self._set_status(CameraStatus.OFFLINE, f"Failed to open video source: {sanitize_stream_uri(self.config.stream_uri)}")
                 return False
 
-            self._set_status(CameraStatus.ONLINE)
-            logger.info("Successfully connected to camera %s", self.config.camera_code)
+            if not active_stop.is_set() and self._stop_event is active_stop:
+                self._set_status(CameraStatus.ONLINE)
+                logger.info("Successfully connected to camera %s", self.config.camera_code)
             return True
         except Exception as e:
             sanitized_err = sanitize_stream_uri(str(e))
-            self._set_status(CameraStatus.ERROR, f"Connection exception: {sanitized_err}")
+            if not active_stop.is_set() and self._stop_event is active_stop:
+                self._set_status(CameraStatus.ERROR, f"Connection exception: {sanitized_err}")
             logger.error("Exception opening camera %s: %s", self.config.camera_code, sanitized_err)
             return False
 
-    def _run_loop(self):
+    def _run_loop(self, run_stop_event: threading.Event | None = None):
         """Main acquisition and sampling loop."""
+        stop_event = run_stop_event or self._stop_event
         reconnect_attempts = 0
         backoff = self.config.reconnect_interval_seconds
         sample_interval = 1.0 / self.config.sampling_fps
@@ -180,7 +216,7 @@ class RTSPStreamWorker:
         sample_count_window = 0
         window_start = time.time()
 
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             # If not connected, attempt connection with backoff
             if self._cap is None or not self._cap.isOpened():
                 is_reconnect = (self.health.total_frames_read > 0 or reconnect_attempts > 0)
@@ -188,7 +224,7 @@ class RTSPStreamWorker:
                     reconnect_attempts += 1
                     self.health.total_reconnects = reconnect_attempts
 
-                connected = self._open_stream()
+                connected = self._open_stream(stop_event)
                 if not connected:
                     if (
                         self.config.max_reconnect_attempts > 0
@@ -199,12 +235,20 @@ class RTSPStreamWorker:
                             self.config.camera_code,
                             self.config.max_reconnect_attempts,
                         )
-                        self.health.status = CameraStatus.ERROR
+                        if self._stop_event is stop_event:
+                            self.health.status = CameraStatus.ERROR
                         break
 
-                    # Wait before retrying (responsive to stop_event)
-                    self._stop_event.wait(timeout=backoff)
-                    backoff = min(backoff * 1.5, 30.0)  # Exponential backoff capped at 30s
+                    # Wait before retrying (responsive to stop_event or manual reconnect_now)
+                    deadline = time.time() + backoff
+                    while not stop_event.is_set() and time.time() < deadline:
+                        if self._wake_event.is_set():
+                            self._wake_event.clear()
+                            backoff = self.config.reconnect_interval_seconds
+                            break
+                        stop_event.wait(timeout=min(0.25, max(0.01, deadline - time.time())))
+                    else:
+                        backoff = min(backoff * 1.5, 8.0)  # Cap LAN RTSP backoff at 8s for fast device recovery
                     continue
                 else:
                     backoff = self.config.reconnect_interval_seconds
@@ -216,6 +260,9 @@ class RTSPStreamWorker:
             except Exception as e:
                 logger.warning("Read error on camera %s: %s", self.config.camera_code, e)
                 ret, frame = False, None
+
+            if stop_event.is_set() or self._stop_event is not stop_event:
+                break
 
             now = time.time()
 
@@ -234,7 +281,7 @@ class RTSPStreamWorker:
                     )
                     self._set_status(CameraStatus.DEGRADED, f"Stream timeout after {time_since_last:.1f}s")
                     self._release_capture()
-                    self._stop_event.wait(timeout=min(self.config.reconnect_interval_seconds, 1.0))
+                    stop_event.wait(timeout=min(self.config.reconnect_interval_seconds, 1.0))
                 else:
                     time.sleep(0.01)
                 continue
@@ -280,5 +327,6 @@ class RTSPStreamWorker:
                 if not accepted:
                     self.health.total_frames_dropped = self.buffer.dropped_count
 
-        self._release_capture()
-        self._set_status(CameraStatus.STOPPED)
+        if self._stop_event is stop_event:
+            self._release_capture()
+            self._set_status(CameraStatus.STOPPED)

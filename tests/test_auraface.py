@@ -20,6 +20,7 @@ def main():
     print("Starting AuraFace GPU test...")
 
     if not MODEL_PATH.exists():
+        
         raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
 
     print(f"Model size: {MODEL_PATH.stat().st_size / (1024**2):.2f} MB")

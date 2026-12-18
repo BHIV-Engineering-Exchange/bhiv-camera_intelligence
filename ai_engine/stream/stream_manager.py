@@ -161,12 +161,14 @@ class CameraStreamManager:
         return False
 
     def start_camera(self, camera_id: int) -> bool:
-        """Start streaming for a specific camera (prevents duplicate worker threads)."""
+        """Start streaming for a specific camera (or wake reconnect if already running)."""
         with self._lock:
             worker = self._workers.get(camera_id)
         if worker:
             if not worker.is_running:
                 worker.start()
+            else:
+                worker.reconnect_now()
             return True
         return False
 
